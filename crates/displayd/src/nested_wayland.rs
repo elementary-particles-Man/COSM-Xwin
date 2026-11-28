@@ -8,6 +8,7 @@ use super::{
 };
 use anyhow::{Context, Result, bail};
 use byteorder::{ByteOrder, LittleEndian};
+use sha2::{Digest, Sha256};
 use std::{
     env,
     fs::File,
@@ -49,6 +50,10 @@ pub(super) struct NestedWaylandBackend {
     configured: bool,
     events: Vec<BackendOutputEvent>,
     backend_instance_id: u64,
+    event_bytes: Vec<u8>,
+    next_callback_id: u32,
+    last_callback_done: Option<u32>,
+    presentation_supported: bool,
 }
 
 impl NestedWaylandBackend {
@@ -118,29 +123,52 @@ impl NestedWaylandBackend {
                 cadence: super::PresentationCadence { period_ns: 16_666_667 },
             }],
             backend_instance_id: epoch,
+            event_bytes: Vec::new(),
+            next_callback_id: 20,
+            last_callback_done: None,
+            presentation_supported: false,
         })
     }
 
-    fn release_host_buffer(&mut self) -> Result<()> {
+    fn drain_host_events(&mut self) -> Result<()> {
         let mut buf = [0u8; 4096];
         self.stream.set_nonblocking(true)?;
         loop {
             match self.stream.read(&mut buf) {
                 Ok(0) => bail!("host Wayland compositor disconnected"),
                 Ok(n) => {
+                    self.event_bytes.extend_from_slice(&buf[..n]);
                     let mut at = 0usize;
-                    while at + 8 <= n {
-                        let word = LittleEndian::read_u32(&buf[at + 4..at + 8]);
+                    while at + 8 <= self.event_bytes.len() {
+                        let word = LittleEndian::read_u32(&self.event_bytes[at + 4..at + 8]);
                         let size = (word >> 16) as usize;
-                        if size < 8 || at + size > n {
+                        if size < 8 || at + size > self.event_bytes.len() {
                             break;
                         }
-                        let object = LittleEndian::read_u32(&buf[at..at + 4]);
+                        let object = LittleEndian::read_u32(&self.event_bytes[at..at + 4]);
                         let opcode = word & 0xffff;
                         if object == BUFFER && opcode == 0 {
                             self.buffer.busy = false;
+                            println!(
+                                "service=displayd op=nested_wayland event=buffer_release object_id={object}"
+                            );
+                        } else if object >= 20 && opcode == 0 {
+                            self.last_callback_done = Some(object);
+                            println!(
+                                "service=displayd op=nested_wayland event=frame_callback_done callback_id={object}"
+                            );
+                        } else if object == XDG_WM_BASE && opcode == 0 && size >= 12 {
+                            let serial = LittleEndian::read_u32(&self.event_bytes[at + 8..at + 12]);
+                            send(&mut self.stream, XDG_WM_BASE, 3, &u32v(serial))?;
+                            self.stream.flush()?;
+                            println!(
+                                "service=displayd op=nested_wayland event=ping_pong serial={serial}"
+                            );
                         }
                         at += size;
+                    }
+                    if at > 0 {
+                        self.event_bytes.drain(..at);
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -154,7 +182,7 @@ impl NestedWaylandBackend {
 
 impl DisplayBackend for NestedWaylandBackend {
     fn poll_output_events(&mut self) -> Result<Vec<BackendOutputEvent>> {
-        self.release_host_buffer()?;
+        self.drain_host_events()?;
         Ok(std::mem::take(&mut self.events))
     }
     fn enumerate_outputs(&self) -> Result<Vec<OutputMode>> {
@@ -184,7 +212,7 @@ impl DisplayBackend for NestedWaylandBackend {
         if !self.configured || request.output_id != self.output.output_id {
             bail!("nested output is not configured");
         }
-        self.release_host_buffer()?;
+        self.drain_host_events()?;
         if self.buffer.busy {
             bail!("nested host buffer is still owned by compositor");
         }
@@ -195,11 +223,29 @@ impl DisplayBackend for NestedWaylandBackend {
             self.buffer.bytes[index * 4..index * 4 + 4].copy_from_slice(&pixel.to_le_bytes());
         }
         self.buffer.file.write_all_at(&self.buffer.bytes, 0)?;
+        let mut reread = vec![0u8; self.buffer.bytes.len()];
+        self.buffer.file.read_exact_at(&mut reread, 0)?;
+        if reread != self.buffer.bytes {
+            bail!("nested SHM reread did not match submitted pixels");
+        }
+        let digest = Sha256::digest(&reread);
+        println!(
+            "service=displayd op=nested_wayland event=internal_pixel_match bytes={} sha256={:x}",
+            reread.len(),
+            digest
+        );
+        let callback_id = self.next_callback_id;
+        self.next_callback_id = self.next_callback_id.saturating_add(1);
+        send(&mut self.stream, SURFACE, 3, &u32v(callback_id))?;
         send(&mut self.stream, SURFACE, 1, &quad(BUFFER, 0, 0))?;
         send(&mut self.stream, SURFACE, 2, &rect(0, 0, self.output.width, self.output.height))?;
         send(&mut self.stream, SURFACE, 6, &[])?;
         self.stream.flush()?;
         self.buffer.busy = true;
+        println!(
+            "service=displayd op=nested_wayland event=frame_commit callback_id={callback_id} buffer_id={BUFFER} frame_id={} generation={} presentation_supported={}",
+            request.frame_id, request.scene_generation, self.presentation_supported
+        );
         self.pending = Some(request);
         self.next_frame = self.next_frame.saturating_add(1);
         Ok(())
@@ -322,6 +368,13 @@ fn create_shm_objects(
         p,
     ))?;
     wayland_wire::fd::send_with_fds(stream, &msg, &[file.as_raw_fd()])?;
+    println!(
+        "service=displayd op=nested_wayland event=shm_fd_transfer fd={} pool_id={} buffer_id={} size={}",
+        file.as_raw_fd(),
+        POOL,
+        BUFFER,
+        len
+    );
     let mut b = Vec::new();
     for v in [BUFFER, 0, width, height, stride, 1] {
         b.extend_from_slice(&v.to_le_bytes());
