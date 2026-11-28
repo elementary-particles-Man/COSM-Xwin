@@ -23,13 +23,13 @@ use wayland_wire::{WaylandMessage, WaylandObjectId, WaylandOpcode};
 
 const DISPLAY: u32 = 1;
 const REGISTRY: u32 = 2;
-const COMPOSITOR: u32 = 3;
-const SHM: u32 = 4;
-const XDG_WM_BASE: u32 = 5;
-const SURFACE: u32 = 6;
-const XDG_SURFACE: u32 = 7;
-const TOPLEVEL: u32 = 8;
-const SYNC: u32 = 9;
+const SYNC: u32 = 3;
+const COMPOSITOR: u32 = 4;
+const SHM: u32 = 5;
+const XDG_WM_BASE: u32 = 6;
+const SURFACE: u32 = 7;
+const XDG_SURFACE: u32 = 8;
+const TOPLEVEL: u32 = 9;
 const POOL: u32 = 10;
 const BUFFER: u32 = 11;
 
@@ -73,7 +73,9 @@ impl NestedWaylandBackend {
         send(&mut stream, XDG_SURFACE, 1, &u32v(TOPLEVEL))?;
         send(&mut stream, TOPLEVEL, 2, &str_arg("COSM-Xwin"))?;
         send(&mut stream, TOPLEVEL, 3, &str_arg("COSM nested desktop"))?;
-        send(&mut stream, XDG_SURFACE, 3, &u32v(SYNC))?;
+        // The initial empty commit requests the first xdg_surface.configure;
+        // no buffer may be attached before its serial is acknowledged.
+        send(&mut stream, SURFACE, 6, &[])?;
 
         let serial = wait_xdg_configure(&mut stream)?;
         send(&mut stream, XDG_SURFACE, 4, &u32v(serial))?;
@@ -363,19 +365,35 @@ fn str_arg(value: &str) -> Vec<u8> {
     p
 }
 fn wait_xdg_configure(stream: &mut UnixStream) -> Result<u32> {
-    let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf)?;
-    let mut at = 0;
-    while at + 12 <= n {
-        let word = LittleEndian::read_u32(&buf[at + 4..at + 8]);
-        let size = (word >> 16) as usize;
-        if size < 12 || at + size > n {
-            break;
+    let mut pending = Vec::new();
+    let mut temp = [0u8; 4096];
+    for _ in 0..16 {
+        let n = stream.read(&mut temp)?;
+        if n == 0 {
+            bail!("host disconnected before xdg_surface.configure");
         }
-        if LittleEndian::read_u32(&buf[at..at + 4]) == XDG_SURFACE && word & 0xffff == 0 {
-            return Ok(LittleEndian::read_u32(&buf[at + 8..at + 12]));
+        pending.extend_from_slice(&temp[..n]);
+        let mut at = 0usize;
+        while at + 8 <= pending.len() {
+            let word = LittleEndian::read_u32(&pending[at + 4..at + 8]);
+            let size = (word >> 16) as usize;
+            let opcode = word & 0xffff;
+            if size < 8 || at + size > pending.len() {
+                break;
+            }
+            let object = LittleEndian::read_u32(&pending[at..at + 4]);
+            if object == XDG_WM_BASE && opcode == 0 && size >= 12 {
+                let serial = LittleEndian::read_u32(&pending[at + 8..at + 12]);
+                send(stream, XDG_WM_BASE, 3, &u32v(serial))?;
+                stream.flush()?;
+            } else if object == XDG_SURFACE && opcode == 0 && size >= 12 {
+                return Ok(LittleEndian::read_u32(&pending[at + 8..at + 12]));
+            }
+            at += size;
         }
-        at += size;
+        if at > 0 {
+            pending.drain(..at);
+        }
     }
     bail!("host xdg_surface.configure was not received")
 }
@@ -390,5 +408,27 @@ mod tests {
     #[test]
     fn socket_name_is_not_treated_as_a_path_without_runtime_dir() {
         assert!(!str_arg("wayland-0").is_empty());
+    }
+
+    #[test]
+    fn initial_display_wire_vectors_match_wayland_contract() {
+        let registry = wayland_wire::codec::encode_message(&WaylandMessage::new(
+            WaylandObjectId(DISPLAY),
+            WaylandOpcode(1),
+            u32v(REGISTRY),
+        ))
+        .unwrap();
+        let callback = wayland_wire::codec::encode_message(&WaylandMessage::new(
+            WaylandObjectId(DISPLAY),
+            WaylandOpcode(0),
+            u32v(SYNC),
+        ))
+        .unwrap();
+        assert_eq!(hex(&registry), "0100000001000c0002000000");
+        assert_eq!(hex(&callback), "0100000000000c0003000000");
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 }
