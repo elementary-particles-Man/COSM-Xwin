@@ -2,6 +2,8 @@
 mod drm_kms;
 #[cfg(target_os = "linux")]
 mod evdev;
+#[cfg(unix)]
+mod nested_wayland;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
@@ -163,6 +165,9 @@ async fn main() -> Result<()> {
                 bail!("drm-kms is supported only on Linux")
             }
         }
+        DisplayBackendType::NestedWayland => {
+            Box::new(nested_wayland::NestedWaylandBackend::connect(state.display_epoch)?)
+        }
         DisplayBackendType::Unavailable => bail!("production display backend is unavailable"),
     };
 
@@ -262,6 +267,7 @@ enum DisplayBackendType {
     Mock,
     HeadlessShm,
     DrmKms,
+    NestedWayland,
     Unavailable,
 }
 
@@ -418,6 +424,7 @@ fn display_backend_from_env(value: Option<&str>) -> Result<DisplayBackendType> {
     match value.unwrap_or("") {
         "headless-shm" => Ok(DisplayBackendType::HeadlessShm),
         "drm-kms" => Ok(DisplayBackendType::DrmKms),
+        "nested-wayland" => Ok(DisplayBackendType::NestedWayland),
         "mock" | "" => Ok(DisplayBackendType::Mock),
         "unavailable" => Ok(DisplayBackendType::Unavailable),
         other => bail!("unknown TUFF_XWIN_DISPLAY_BACKEND: {other}"),

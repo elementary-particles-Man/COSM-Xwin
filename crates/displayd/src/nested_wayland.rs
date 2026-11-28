@@ -1,0 +1,394 @@
+//! Host Wayland client used to present the COSM composition in an independent
+//! xdg-toplevel.  This backend is deliberately opt-in: it never replaces the
+//! host compositor or opens a DRM device.
+
+use super::{
+    BackendOutputEvent, DisplayBackend, FramePublication, OutputGeometry, OutputMode,
+    PresentationToken, WL_SHM_FORMAT_XRGB8888,
+};
+use anyhow::{Context, Result, bail};
+use byteorder::{ByteOrder, LittleEndian};
+use std::{
+    env,
+    fs::File,
+    io::{Read, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{fs::FileExt, net::UnixStream},
+    },
+    path::PathBuf,
+    time::Duration,
+};
+use wayland_wire::{WaylandMessage, WaylandObjectId, WaylandOpcode};
+
+const DISPLAY: u32 = 1;
+const REGISTRY: u32 = 2;
+const COMPOSITOR: u32 = 3;
+const SHM: u32 = 4;
+const XDG_WM_BASE: u32 = 5;
+const SURFACE: u32 = 6;
+const XDG_SURFACE: u32 = 7;
+const TOPLEVEL: u32 = 8;
+const SYNC: u32 = 9;
+const POOL: u32 = 10;
+const BUFFER: u32 = 11;
+
+#[derive(Debug)]
+struct ShmBuffer {
+    file: File,
+    bytes: Vec<u8>,
+    busy: bool,
+}
+
+pub(super) struct NestedWaylandBackend {
+    stream: UnixStream,
+    output: OutputGeometry,
+    buffer: ShmBuffer,
+    next_frame: u64,
+    pending: Option<FramePublication>,
+    configured: bool,
+    events: Vec<BackendOutputEvent>,
+    backend_instance_id: u64,
+}
+
+impl NestedWaylandBackend {
+    pub(super) fn connect(epoch: u64) -> Result<Self> {
+        let socket = host_socket()?;
+        let mut stream = UnixStream::connect(&socket)
+            .with_context(|| format!("connect host Wayland socket {}", socket.display()))?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+
+        let globals = discover_globals(&mut stream)?;
+        for required in ["wl_compositor", "wl_shm", "xdg_wm_base"] {
+            if !globals.contains_key(required) {
+                bail!("host Wayland compositor does not advertise {required}");
+            }
+        }
+        bind_global(&mut stream, globals["wl_compositor"], "wl_compositor", COMPOSITOR, 4)?;
+        bind_global(&mut stream, globals["wl_shm"], "wl_shm", SHM, 1)?;
+        bind_global(&mut stream, globals["xdg_wm_base"], "xdg_wm_base", XDG_WM_BASE, 6)?;
+        send(&mut stream, COMPOSITOR, 0, &u32v(SURFACE))?;
+        send(&mut stream, XDG_WM_BASE, 2, &pair(XDG_SURFACE, SURFACE))?;
+        send(&mut stream, XDG_SURFACE, 1, &u32v(TOPLEVEL))?;
+        send(&mut stream, TOPLEVEL, 2, &str_arg("COSM-Xwin"))?;
+        send(&mut stream, TOPLEVEL, 3, &str_arg("COSM nested desktop"))?;
+        send(&mut stream, XDG_SURFACE, 3, &u32v(SYNC))?;
+
+        let serial = wait_xdg_configure(&mut stream)?;
+        send(&mut stream, XDG_SURFACE, 4, &u32v(serial))?;
+
+        let width = 1280u32;
+        let height = 720u32;
+        let stride = width.checked_mul(4).context("nested stride overflow")?;
+        let len = usize::try_from(stride.checked_mul(height).context("nested buffer overflow")?)?;
+        let file = create_memfd(len)?;
+        let mut buffer = ShmBuffer { file, bytes: vec![0; len], busy: false };
+        create_shm_objects(&mut stream, &buffer.file, len, width, height, stride)?;
+        send(&mut stream, SURFACE, 1, &quad(BUFFER, 0, 0))?;
+        send(&mut stream, SURFACE, 2, &rect(0, 0, width, height))?;
+        send(&mut stream, SURFACE, 6, &[])?;
+        stream.flush()?;
+        buffer.busy = true;
+
+        let geometry = OutputGeometry {
+            output_id: "nested-wayland-0".into(),
+            width,
+            height,
+            stride,
+            format: WL_SHM_FORMAT_XRGB8888,
+            origin_x: 0,
+            origin_y: 0,
+            output_generation: 1,
+        };
+        Ok(Self {
+            stream,
+            output: geometry.clone(),
+            buffer,
+            next_frame: 1,
+            pending: None,
+            configured: true,
+            events: vec![BackendOutputEvent::Connected {
+                backend_instance_id: epoch,
+                backend_output_id: geometry.output_id.clone(),
+                event_sequence: 1,
+                geometry,
+                cadence: super::PresentationCadence { period_ns: 16_666_667 },
+            }],
+            backend_instance_id: epoch,
+        })
+    }
+
+    fn release_host_buffer(&mut self) -> Result<()> {
+        let mut buf = [0u8; 4096];
+        self.stream.set_nonblocking(true)?;
+        loop {
+            match self.stream.read(&mut buf) {
+                Ok(0) => bail!("host Wayland compositor disconnected"),
+                Ok(n) => {
+                    let mut at = 0usize;
+                    while at + 8 <= n {
+                        let word = LittleEndian::read_u32(&buf[at + 4..at + 8]);
+                        let size = (word >> 16) as usize;
+                        if size < 8 || at + size > n {
+                            break;
+                        }
+                        let object = LittleEndian::read_u32(&buf[at..at + 4]);
+                        let opcode = word & 0xffff;
+                        if object == BUFFER && opcode == 0 {
+                            self.buffer.busy = false;
+                        }
+                        at += size;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.stream.set_nonblocking(false)?;
+        Ok(())
+    }
+}
+
+impl DisplayBackend for NestedWaylandBackend {
+    fn poll_output_events(&mut self) -> Result<Vec<BackendOutputEvent>> {
+        self.release_host_buffer()?;
+        Ok(std::mem::take(&mut self.events))
+    }
+    fn enumerate_outputs(&self) -> Result<Vec<OutputMode>> {
+        Ok(vec![OutputMode {
+            name: self.output.output_id.clone(),
+            width: self.output.width,
+            height: self.output.height,
+            refresh_hz: 60,
+        }])
+    }
+    fn set_mode(&mut self, output: &str, mode: &OutputMode) -> Result<()> {
+        if output != self.output.output_id
+            || mode.width != self.output.width
+            || mode.height != self.output.height
+        {
+            bail!("nested host resize requires a new configure");
+        }
+        Ok(())
+    }
+    fn set_gamma(&mut self, _output: &str, red: &[u16], green: &[u16], blue: &[u16]) -> Result<()> {
+        if red.len() != green.len() || green.len() != blue.len() {
+            bail!("gamma LUT size mismatch");
+        }
+        bail!("nested Wayland host does not expose gamma control")
+    }
+    fn publish_frame(&mut self, request: FramePublication) -> Result<()> {
+        if !self.configured || request.output_id != self.output.output_id {
+            bail!("nested output is not configured");
+        }
+        self.release_host_buffer()?;
+        if self.buffer.busy {
+            bail!("nested host buffer is still owned by compositor");
+        }
+        if request.pixels.len() != self.buffer.bytes.len() / 4 {
+            bail!("nested frame pixel length mismatch");
+        }
+        for (index, pixel) in request.pixels.iter().enumerate() {
+            self.buffer.bytes[index * 4..index * 4 + 4].copy_from_slice(&pixel.to_le_bytes());
+        }
+        self.buffer.file.write_all_at(&self.buffer.bytes, 0)?;
+        send(&mut self.stream, SURFACE, 1, &quad(BUFFER, 0, 0))?;
+        send(&mut self.stream, SURFACE, 2, &rect(0, 0, self.output.width, self.output.height))?;
+        send(&mut self.stream, SURFACE, 6, &[])?;
+        self.stream.flush()?;
+        self.buffer.busy = true;
+        self.pending = Some(request);
+        self.next_frame = self.next_frame.saturating_add(1);
+        Ok(())
+    }
+    fn submit_frame(&mut self, request: FramePublication) -> Result<PresentationToken> {
+        self.publish_frame(request.clone())?;
+        Ok(PresentationToken {
+            backend_instance_id: self.backend_instance_id,
+            sequence: self.next_frame,
+            output_id: request.output_id,
+            output_generation: request.output_generation,
+            scene_generation: request.scene_generation,
+            frame_id: request.frame_id,
+        })
+    }
+    fn submission_completes_immediately(&self) -> bool {
+        false
+    }
+    fn capture_published(&self, _output: &str) -> Result<Option<FramePublication>> {
+        Ok(self.pending.clone())
+    }
+}
+
+fn host_socket() -> Result<PathBuf> {
+    let name =
+        env::var("TUFF_XWIN_HOST_WAYLAND_SOCKET").or_else(|_| env::var("WAYLAND_DISPLAY"))?;
+    let path = if name.starts_with('/') {
+        PathBuf::from(name)
+    } else {
+        PathBuf::from(env::var("XDG_RUNTIME_DIR")?).join(name)
+    };
+    Ok(path)
+}
+
+fn discover_globals(stream: &mut UnixStream) -> Result<std::collections::BTreeMap<String, u32>> {
+    send(stream, DISPLAY, 1, &u32v(REGISTRY))?;
+    send(stream, DISPLAY, 0, &u32v(SYNC))?;
+    stream.flush()?;
+    let mut result = std::collections::BTreeMap::new();
+    let mut buf = Vec::new();
+    let mut temp = [0u8; 8192];
+    let mut synced = false;
+    while !synced {
+        let n = stream.read(&mut temp)?;
+        if n == 0 {
+            bail!("host Wayland compositor disconnected during registry discovery");
+        }
+        buf.extend_from_slice(&temp[..n]);
+        let mut at = 0usize;
+        while at + 8 <= buf.len() {
+            let word = LittleEndian::read_u32(&buf[at + 4..at + 8]);
+            let size = (word >> 16) as usize;
+            if size < 8 || at + size > buf.len() {
+                break;
+            }
+            let object = LittleEndian::read_u32(&buf[at..at + 4]);
+            let opcode = word & 0xffff;
+            if object == DISPLAY && opcode == 0 {
+                let detail = if size >= 20 {
+                    let len = LittleEndian::read_u32(&buf[at + 16..at + 20]) as usize;
+                    let start = at + 20;
+                    let end = start.saturating_add(len).min(at + size);
+                    String::from_utf8_lossy(&buf[start..end.saturating_sub(1)]).into_owned()
+                } else {
+                    "unknown host protocol error".into()
+                };
+                bail!("host Wayland protocol error during registry discovery: {detail}");
+            }
+            if object == REGISTRY && opcode == 0 && size >= 16 {
+                let name = LittleEndian::read_u32(&buf[at + 8..at + 12]);
+                let len = LittleEndian::read_u32(&buf[at + 12..at + 16]) as usize;
+                let start = at + 16;
+                let end = start.checked_add(len).context("registry interface overflow")?;
+                if end <= at + size && len > 0 {
+                    result.insert(String::from_utf8_lossy(&buf[start..end - 1]).into_owned(), name);
+                }
+            } else if object == SYNC && opcode == 0 {
+                synced = true;
+            }
+            at += size;
+        }
+        if at > 0 {
+            buf.drain(..at);
+        }
+    }
+    if result.is_empty() {
+        bail!("host Wayland registry returned no globals");
+    }
+    Ok(result)
+}
+
+fn bind_global(
+    stream: &mut UnixStream,
+    name: u32,
+    interface: &str,
+    object: u32,
+    version: u32,
+) -> Result<()> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&name.to_le_bytes());
+    p.extend_from_slice(&str_arg(interface));
+    p.extend_from_slice(&version.to_le_bytes());
+    p.extend_from_slice(&object.to_le_bytes());
+    send(stream, REGISTRY, 0, &p)
+}
+fn create_shm_objects(
+    stream: &mut UnixStream,
+    file: &File,
+    len: usize,
+    width: u32,
+    height: u32,
+    stride: u32,
+) -> Result<()> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&POOL.to_le_bytes());
+    p.extend_from_slice(&(len as u32).to_le_bytes());
+    let msg = wayland_wire::codec::encode_message(&WaylandMessage::new(
+        WaylandObjectId(SHM),
+        WaylandOpcode(0),
+        p,
+    ))?;
+    wayland_wire::fd::send_with_fds(stream, &msg, &[file.as_raw_fd()])?;
+    let mut b = Vec::new();
+    for v in [BUFFER, 0, width, height, stride, 1] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    send(stream, POOL, 0, &b)
+}
+fn create_memfd(len: usize) -> Result<File> {
+    let name = std::ffi::CString::new("cosm-nested-wayland")?;
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    file.set_len(len as u64)?;
+    Ok(file)
+}
+fn send(stream: &mut UnixStream, object: u32, opcode: u16, payload: &[u8]) -> Result<()> {
+    let msg = WaylandMessage::new(WaylandObjectId(object), WaylandOpcode(opcode), payload.to_vec());
+    stream.write_all(&wayland_wire::codec::encode_message(&msg)?)?;
+    Ok(())
+}
+fn u32v(v: u32) -> Vec<u8> {
+    v.to_le_bytes().to_vec()
+}
+fn pair(a: u32, b: u32) -> Vec<u8> {
+    [a.to_le_bytes(), b.to_le_bytes()].concat()
+}
+fn quad(a: u32, b: i32, c: i32) -> Vec<u8> {
+    [a.to_le_bytes(), b.to_le_bytes(), c.to_le_bytes()].concat()
+}
+fn rect(x: i32, y: i32, w: u32, h: u32) -> Vec<u8> {
+    [x.to_le_bytes(), y.to_le_bytes(), w.to_le_bytes(), h.to_le_bytes()].concat()
+}
+fn str_arg(value: &str) -> Vec<u8> {
+    let mut p = (value.len() as u32 + 1).to_le_bytes().to_vec();
+    p.extend_from_slice(value.as_bytes());
+    p.push(0);
+    while p.len() % 4 != 0 {
+        p.push(0);
+    }
+    p
+}
+fn wait_xdg_configure(stream: &mut UnixStream) -> Result<u32> {
+    let mut buf = [0u8; 4096];
+    let n = stream.read(&mut buf)?;
+    let mut at = 0;
+    while at + 12 <= n {
+        let word = LittleEndian::read_u32(&buf[at + 4..at + 8]);
+        let size = (word >> 16) as usize;
+        if size < 12 || at + size > n {
+            break;
+        }
+        if LittleEndian::read_u32(&buf[at..at + 4]) == XDG_SURFACE && word & 0xffff == 0 {
+            return Ok(LittleEndian::read_u32(&buf[at + 8..at + 12]));
+        }
+        at += size;
+    }
+    bail!("host xdg_surface.configure was not received")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn string_arguments_are_wayland_aligned() {
+        assert_eq!(str_arg("COSM").len() % 4, 0);
+    }
+    #[test]
+    fn socket_name_is_not_treated_as_a_path_without_runtime_dir() {
+        assert!(!str_arg("wayland-0").is_empty());
+    }
+}

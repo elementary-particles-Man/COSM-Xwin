@@ -389,6 +389,7 @@ dependencies = [
  "anyhow",
  "ashpd",
  "async-trait",
+ "byteorder",
  "libc",
  "pipewire",
  "serde_json",
@@ -396,6 +397,7 @@ dependencies = [
  "tokio",
  "vulkan-backend",
  "waybroker-common",
+ "wayland-wire",
  "x11rb",
 ]
 

@@ -17,6 +17,8 @@ ashpd = { version = "0.9", optional = true, default-features = false, features =
 pipewire = { version = "0.10", optional = true }
 async-trait = "0.1"
 libc.workspace = true
+byteorder = "1.5"
+wayland-wire.workspace = true
 
 [features]
 default = []
