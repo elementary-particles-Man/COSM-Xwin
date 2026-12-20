@@ -119,38 +119,26 @@ impl BrowserSecurityPolicy {
                     }
                 }
             }
-            XwinCapability::RequestScreenCapture => {
-                let visible = ctx
-                    .visible_surface
-                    .clone()
-                    .or_else(|| ctx.target_surface.clone())
-                    .or_else(|| ctx.source_surface.clone());
-                match visible {
-                    Some(surface) => {
-                        let scope = GrantScope::VisibleSurface(surface);
-                        if ctx.has_grant(capability, &scope) {
-                            SecurityDecision::Allow
-                        } else {
-                            SecurityDecision::RequireUserGrant {
-                                grant: CapabilityGrant::new(
-                                    capability,
-                                    scope,
-                                    GrantLifetime::OneShot,
-                                ),
-                                reason: DecisionReason::ScreenCaptureRequiresVisibleGrant,
-                            }
+            XwinCapability::RequestScreenCapture => match ctx.visible_surface.clone() {
+                Some(surface) => {
+                    let scope = GrantScope::VisibleSurface(surface);
+                    if ctx.has_grant(capability, &scope) {
+                        SecurityDecision::Allow
+                    } else {
+                        SecurityDecision::RequireUserGrant {
+                            grant: CapabilityGrant::new(
+                                capability,
+                                scope,
+                                GrantLifetime::OneShot,
+                            ),
+                            reason: DecisionReason::ScreenCaptureRequiresVisibleGrant,
                         }
                     }
-                    None => SecurityDecision::RequireUserGrant {
-                        grant: CapabilityGrant::new(
-                            capability,
-                            GrantScope::Session,
-                            GrantLifetime::OneShot,
-                        ),
-                        reason: DecisionReason::ScreenCaptureRequiresVisibleGrant,
-                    },
                 }
-            }
+                None => SecurityDecision::Deny {
+                    reason: DecisionReason::ScreenCaptureRequiresVisibleGrant,
+                },
+            },
             XwinCapability::ReceiveImeText => {
                 if Self::same_surface(ctx.focus_surface.as_ref(), ctx.source_surface.as_ref()) {
                     SecurityDecision::Allow
@@ -210,18 +198,16 @@ impl BrowserSecurityPolicy {
 
 impl SecurityPolicy for BrowserSecurityPolicy {
     fn decide(&self, ctx: &PolicyContext, capability: XwinCapability) -> SecurityDecision {
-        match (ctx.client.kind, Self::effective_trust(ctx)) {
-            (ClientKind::SystemApp, ClientTrust::TrustedSystem) => {
-                Self::allowed_for_trusted_system(ctx, capability)
-            }
-            (ClientKind::NativeApp, ClientTrust::UserApp) => {
-                Self::allowed_for_user_app(ctx, capability)
-            }
-            (ClientKind::Browser, _) => Self::allowed_for_hostile(ctx, capability),
-            (ClientKind::Unknown, _) => {
+        if ctx.client.kind == ClientKind::Unknown {
+            return SecurityDecision::Deny { reason: DecisionReason::UnknownClientDefaultDeny };
+        }
+        match Self::effective_trust(ctx) {
+            ClientTrust::TrustedSystem => Self::allowed_for_trusted_system(ctx, capability),
+            ClientTrust::UserApp => Self::allowed_for_user_app(ctx, capability),
+            ClientTrust::Hostile => Self::allowed_for_hostile(ctx, capability),
+            ClientTrust::Unknown => {
                 SecurityDecision::Deny { reason: DecisionReason::UnknownClientDefaultDeny }
             }
-            _ => SecurityDecision::Deny { reason: DecisionReason::BrowserHostileDefaultDeny },
         }
     }
 }
@@ -376,6 +362,36 @@ mod tests {
         assert!(matches!(
             decision,
             SecurityDecision::Deny { reason: DecisionReason::UnknownCapabilityDenied }
+        ));
+    }
+
+    #[test]
+    fn screen_capture_without_visible_surface_denies_instead_of_source_fallback() {
+        let policy = BrowserSecurityPolicy;
+        let ctx = PolicyContext::new(browser_hostile_client("renderer-1", "org.example.browser"))
+            .with_source_surface("hidden-surface");
+        let decision = policy.decide(&ctx, XwinCapability::RequestScreenCapture);
+        assert!(matches!(
+            decision,
+            SecurityDecision::Deny { reason: DecisionReason::ScreenCaptureRequiresVisibleGrant }
+        ));
+    }
+
+    #[test]
+    fn manually_downgraded_native_app_uses_effective_hostile_trust() {
+        let policy = BrowserSecurityPolicy;
+        let profile = ClientProfile {
+            client_id: ClientId::from("downgraded-1"),
+            app_id: AppId::from("org.example.native"),
+            primary_surface: None,
+            kind: ClientKind::NativeApp,
+            trust: ClientTrust::Hostile,
+        };
+        let ctx = PolicyContext::new(profile);
+        let decision = policy.decide(&ctx, XwinCapability::RequestCompositorPrivilegedOperation);
+        assert!(matches!(
+            decision,
+            SecurityDecision::Deny { reason: DecisionReason::CompositorPrivilegeDenied }
         ));
     }
 }

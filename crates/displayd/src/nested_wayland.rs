@@ -4,12 +4,13 @@
 
 use super::{
     BackendOutputEvent, DisplayBackend, FramePublication, OutputGeometry, OutputMode,
-    PresentationToken, WL_SHM_FORMAT_XRGB8888,
+    PresentationCompletion, PresentationToken, WL_SHM_FORMAT_XRGB8888,
 };
 use anyhow::{Context, Result, bail};
 use byteorder::{ByteOrder, LittleEndian};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     env,
     fs::File,
     io::{Read, Write},
@@ -53,6 +54,8 @@ pub(super) struct NestedWaylandBackend {
     event_bytes: Vec<u8>,
     next_callback_id: u32,
     last_callback_done: Option<u32>,
+    pending_callbacks: BTreeMap<u32, PresentationToken>,
+    completed_presentations: Vec<(PresentationToken, PresentationCompletion)>,
     presentation_supported: bool,
 }
 
@@ -126,13 +129,39 @@ impl NestedWaylandBackend {
             event_bytes: Vec::new(),
             next_callback_id: 20,
             last_callback_done: None,
+            pending_callbacks: BTreeMap::new(),
+            completed_presentations: Vec::new(),
             presentation_supported: false,
         })
     }
 
+    fn alloc_callback_id(&mut self) -> Result<u32> {
+        let start = self.next_callback_id.max(20);
+        let mut candidate = start;
+        loop {
+            if !self.pending_callbacks.contains_key(&candidate) {
+                self.next_callback_id =
+                    if candidate == u32::MAX { 20 } else { candidate + 1 };
+                return Ok(candidate);
+            }
+            candidate = if candidate == u32::MAX { 20 } else { candidate + 1 };
+            if candidate == start {
+                bail!("nested Wayland callback ID space exhausted");
+            }
+        }
+    }
+
     fn drain_host_events(&mut self) -> Result<()> {
-        let mut buf = [0u8; 4096];
         self.stream.set_nonblocking(true)?;
+        let result = self.drain_host_events_nonblocking();
+        let restore = self.stream.set_nonblocking(false);
+        result?;
+        restore?;
+        Ok(())
+    }
+
+    fn drain_host_events_nonblocking(&mut self) -> Result<()> {
+        let mut buf = [0u8; 4096];
         loop {
             match self.stream.read(&mut buf) {
                 Ok(0) => bail!("host Wayland compositor disconnected"),
@@ -152,8 +181,12 @@ impl NestedWaylandBackend {
                             println!(
                                 "service=displayd op=nested_wayland event=buffer_release object_id={object}"
                             );
-                        } else if object >= 20 && opcode == 0 {
+                        } else if opcode == 0
+                            && let Some(token) = self.pending_callbacks.remove(&object)
+                        {
                             self.last_callback_done = Some(object);
+                            self.completed_presentations
+                                .push((token, PresentationCompletion::Presented));
                             println!(
                                 "service=displayd op=nested_wayland event=frame_callback_done callback_id={object}"
                             );
@@ -175,40 +208,14 @@ impl NestedWaylandBackend {
                 Err(e) => return Err(e.into()),
             }
         }
-        self.stream.set_nonblocking(false)?;
         Ok(())
     }
-}
 
-impl DisplayBackend for NestedWaylandBackend {
-    fn poll_output_events(&mut self) -> Result<Vec<BackendOutputEvent>> {
-        self.drain_host_events()?;
-        Ok(std::mem::take(&mut self.events))
-    }
-    fn enumerate_outputs(&self) -> Result<Vec<OutputMode>> {
-        Ok(vec![OutputMode {
-            name: self.output.output_id.clone(),
-            width: self.output.width,
-            height: self.output.height,
-            refresh_hz: 60,
-        }])
-    }
-    fn set_mode(&mut self, output: &str, mode: &OutputMode) -> Result<()> {
-        if output != self.output.output_id
-            || mode.width != self.output.width
-            || mode.height != self.output.height
-        {
-            bail!("nested host resize requires a new configure");
-        }
-        Ok(())
-    }
-    fn set_gamma(&mut self, _output: &str, red: &[u16], green: &[u16], blue: &[u16]) -> Result<()> {
-        if red.len() != green.len() || green.len() != blue.len() {
-            bail!("gamma LUT size mismatch");
-        }
-        bail!("nested Wayland host does not expose gamma control")
-    }
-    fn publish_frame(&mut self, request: FramePublication) -> Result<()> {
+    fn publish_frame_inner(
+        &mut self,
+        request: FramePublication,
+        token: Option<PresentationToken>,
+    ) -> Result<()> {
         if !self.configured || request.output_id != self.output.output_id {
             bail!("nested output is not configured");
         }
@@ -234,14 +241,16 @@ impl DisplayBackend for NestedWaylandBackend {
             reread.len(),
             digest
         );
-        let callback_id = self.next_callback_id;
-        self.next_callback_id = self.next_callback_id.saturating_add(1);
+        let callback_id = self.alloc_callback_id()?;
         send(&mut self.stream, SURFACE, 3, &u32v(callback_id))?;
         send(&mut self.stream, SURFACE, 1, &quad(BUFFER, 0, 0))?;
         send(&mut self.stream, SURFACE, 2, &rect(0, 0, self.output.width, self.output.height))?;
         send(&mut self.stream, SURFACE, 6, &[])?;
         self.stream.flush()?;
         self.buffer.busy = true;
+        if let Some(token) = token {
+            self.pending_callbacks.insert(callback_id, token);
+        }
         println!(
             "service=displayd op=nested_wayland event=frame_commit callback_id={callback_id} buffer_id={BUFFER} frame_id={} generation={} presentation_supported={}",
             request.frame_id, request.scene_generation, self.presentation_supported
@@ -250,16 +259,56 @@ impl DisplayBackend for NestedWaylandBackend {
         self.next_frame = self.next_frame.saturating_add(1);
         Ok(())
     }
+}
+
+impl DisplayBackend for NestedWaylandBackend {
+    fn poll_output_events(&mut self) -> Result<Vec<BackendOutputEvent>> {
+        self.drain_host_events()?;
+        Ok(std::mem::take(&mut self.events))
+    }
+    fn poll_presentation_completions(
+        &mut self,
+    ) -> Result<Vec<(PresentationToken, PresentationCompletion)>> {
+        self.drain_host_events()?;
+        Ok(std::mem::take(&mut self.completed_presentations))
+    }
+    fn enumerate_outputs(&self) -> Result<Vec<OutputMode>> {
+        Ok(vec![OutputMode {
+            name: self.output.output_id.clone(),
+            width: self.output.width,
+            height: self.output.height,
+            refresh_hz: 60,
+        }])
+    }
+    fn set_mode(&mut self, output: &str, mode: &OutputMode) -> Result<()> {
+        if output != self.output.output_id
+            || mode.width != self.output.width
+            || mode.height != self.output.height
+        {
+            bail!("nested host resize requires a new configure");
+        }
+        Ok(())
+    }
+    fn set_gamma(&mut self, _output: &str, red: &[u16], green: &[u16], blue: &[u16]) -> Result<()> {
+        if red.len() != green.len() || green.len() != blue.len() {
+            bail!("gamma LUT size mismatch");
+        }
+        bail!("nested Wayland host does not expose gamma control")
+    }
+    fn publish_frame(&mut self, request: FramePublication) -> Result<()> {
+        self.publish_frame_inner(request, None)
+    }
     fn submit_frame(&mut self, request: FramePublication) -> Result<PresentationToken> {
-        self.publish_frame(request.clone())?;
-        Ok(PresentationToken {
+        let token = PresentationToken {
             backend_instance_id: self.backend_instance_id,
             sequence: self.next_frame,
-            output_id: request.output_id,
+            output_id: request.output_id.clone(),
             output_generation: request.output_generation,
             scene_generation: request.scene_generation,
             frame_id: request.frame_id,
-        })
+        };
+        self.publish_frame_inner(request, Some(token.clone()))?;
+        Ok(token)
     }
     fn submission_completes_immediately(&self) -> bool {
         false
@@ -483,5 +532,117 @@ mod tests {
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn mock_backend(width: u32, height: u32) -> (NestedWaylandBackend, UnixStream) {
+        let (client, server) = UnixStream::pair().expect("unix stream pair");
+        client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        client.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let stride = width * 4;
+        let len = (stride * height) as usize;
+        let file = create_memfd(len).unwrap();
+        let geometry = OutputGeometry {
+            output_id: "nested-wayland-0".into(),
+            width,
+            height,
+            stride,
+            format: WL_SHM_FORMAT_XRGB8888,
+            origin_x: 0,
+            origin_y: 0,
+            output_generation: 1,
+        };
+        let backend = NestedWaylandBackend {
+            stream: client,
+            output: geometry,
+            buffer: ShmBuffer { file, bytes: vec![0; len], busy: false },
+            next_frame: 1,
+            pending: None,
+            configured: true,
+            events: Vec::new(),
+            backend_instance_id: 7,
+            event_bytes: Vec::new(),
+            next_callback_id: 20,
+            last_callback_done: None,
+            pending_callbacks: BTreeMap::new(),
+            completed_presentations: Vec::new(),
+            presentation_supported: false,
+        };
+        (backend, server)
+    }
+
+    fn mock_frame(output: &OutputGeometry, frame_id: u64, generation: u64) -> FramePublication {
+        FramePublication {
+            frame_id,
+            commit_id: frame_id,
+            output_id: output.output_id.clone(),
+            output_generation: output.output_generation,
+            scene_epoch: 1,
+            scene_generation: generation,
+            geometry: output.clone(),
+            format: output.format,
+            stride: output.stride,
+            pixels: std::sync::Arc::from(vec![0xff112233u32; (output.width * output.height) as usize]),
+            damage: Vec::new(),
+        }
+    }
+
+    fn send_event(stream: &mut UnixStream, object: u32, opcode: u16, payload: &[u8]) {
+        send(stream, object, opcode, payload).unwrap();
+        stream.flush().unwrap();
+    }
+
+    #[test]
+    fn submit_frame_tracks_exact_callback_id_and_preserves_sequence() {
+        let (mut backend, mut host) = mock_backend(2, 2);
+        let frame = mock_frame(&backend.output, 1, 5);
+        let token = backend.submit_frame(frame).expect("submit frame 1");
+        assert_eq!(token.sequence, 1);
+        assert_eq!(token.frame_id, 1);
+        assert_eq!(token.backend_instance_id, 7);
+        assert!(backend.buffer.busy);
+
+        // Unregistered object id >= 20 with opcode 0 must not fabricate completion.
+        send_event(&mut host, 99, 0, &u32v(1234));
+        assert!(backend.poll_presentation_completions().unwrap().is_empty());
+
+        // Matching registered callback id completes exactly once.
+        send_event(&mut host, 20, 0, &u32v(1235));
+        let done = backend.poll_presentation_completions().unwrap();
+        assert_eq!(done, vec![(token.clone(), PresentationCompletion::Presented)]);
+
+        // Duplicate done for same callback must be ignored.
+        send_event(&mut host, 20, 0, &u32v(1236));
+        assert!(backend.poll_presentation_completions().unwrap().is_empty());
+
+        // Host buffer release unblocks the next submission.
+        send_event(&mut host, BUFFER, 0, &[]);
+        let token2 = backend
+            .submit_frame(mock_frame(&backend.output, 2, 6))
+            .expect("submit frame 2 after release");
+        assert_eq!(token2.sequence, 2);
+        assert_eq!(token2.frame_id, 2);
+    }
+
+    #[test]
+    fn drain_host_events_replies_pong_and_restores_blocking_on_disconnect() {
+        let (mut backend, mut host) = mock_backend(2, 2);
+        send_event(&mut host, XDG_WM_BASE, 0, &u32v(42));
+        backend.drain_host_events().unwrap();
+
+        let mut pong = [0u8; 12];
+        host.read_exact(&mut pong).unwrap();
+        assert_eq!(LittleEndian::read_u32(&pong[0..4]), XDG_WM_BASE);
+        assert_eq!(LittleEndian::read_u16(&pong[4..6]), 3);
+        assert_eq!(LittleEndian::read_u32(&pong[8..12]), 42);
+
+        drop(host);
+        assert!(backend.drain_host_events().is_err());
+
+        // Socket must be restored to blocking mode even after an error (WouldBlock must not leak).
+        let mut buf = [0u8; 1];
+        let err = backend.stream.read(&mut buf);
+        // On a closed peer, read returns Ok(0) immediately; verify we can still read without WouldBlock.
+        assert!(!matches!(err, Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock));
     }
 }

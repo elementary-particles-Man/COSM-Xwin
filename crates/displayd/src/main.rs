@@ -446,6 +446,7 @@ async fn handle_client(
     stream.set_read_timeout(Some(IPC_READ_TIMEOUT))?;
     stream.set_write_timeout(Some(IPC_WRITE_TIMEOUT))?;
     apply_backend_output_events(state, display_backend)?;
+    apply_backend_presentation_completions(state, display_backend)?;
     let request: IpcEnvelope = {
         let mut reader = BufReader::new(stream.try_clone()?);
         read_ipc_envelope(&mut reader)?
@@ -632,6 +633,64 @@ fn apply_backend_output_events(
         publish_topology_delta(state, &published_event);
     }
     Ok(())
+}
+
+fn apply_backend_presentation_completions(
+    state: &mut DisplayState,
+    display_backend: &mut dyn DisplayBackend,
+) -> Result<()> {
+    for (token, outcome) in display_backend.poll_presentation_completions()? {
+        let result = finish_backend_completion(state, display_backend, token.clone(), outcome);
+        if !matches!(result, PresentationCompletion::Presented) {
+            eprintln!(
+                "service=displayd op=poll_presentation_completion event=non_presented output={} frame_id={} result={result:?}",
+                token.output_id, token.frame_id
+            );
+        }
+    }
+    Ok(())
+}
+
+fn client_profile_for_role(role: ServiceRole) -> xwin_sec::ClientProfile {
+    match role {
+        ServiceRole::Displayd => xwin_sec::ClientProfile::system_app("displayd", "cosm.displayd"),
+        ServiceRole::Sessiond => xwin_sec::ClientProfile::system_app("sessiond", "cosm.sessiond"),
+        ServiceRole::Lockd => xwin_sec::ClientProfile::system_app("lockd", "cosm.lockd"),
+        ServiceRole::Watchdog => xwin_sec::ClientProfile::system_app("watchdog", "cosm.watchdog"),
+        ServiceRole::Compd => xwin_sec::ClientProfile::native_app("compd", "cosm.compd"),
+        ServiceRole::Waylandd => xwin_sec::ClientProfile::native_app("waylandd", "cosm.waylandd"),
+        ServiceRole::X11Bridge => xwin_sec::browser_hostile_client("x11bridge", "cosm.x11bridge"),
+    }
+}
+
+fn authorize_privileged_display_op(source: ServiceRole) -> Option<DisplayEvent> {
+    use xwin_sec::{
+        BrowserSecurityPolicy, CapabilityGrant, GrantLifetime, GrantScope, PolicyContext,
+        SecurityDecision, SecurityPolicy, XwinCapability,
+    };
+
+    let mut ctx = PolicyContext::new(client_profile_for_role(source));
+    if matches!(source, ServiceRole::Displayd | ServiceRole::Sessiond) {
+        ctx = ctx.with_grant(CapabilityGrant::new(
+            XwinCapability::RequestCompositorPrivilegedOperation,
+            GrantScope::Compositor,
+            GrantLifetime::OneShot,
+        ));
+    }
+    match BrowserSecurityPolicy
+        .decide(&ctx, XwinCapability::RequestCompositorPrivilegedOperation)
+    {
+        SecurityDecision::Allow => None,
+        SecurityDecision::Deny { reason }
+        | SecurityDecision::RequireUserGrant { reason, .. }
+        | SecurityDecision::Degrade { reason } => Some(DisplayEvent::Rejected {
+            reason: format!(
+                "{}: privileged display operation denied for {}",
+                reason.code(),
+                source.as_str()
+            ),
+        }),
+    }
 }
 
 fn apply_backend_output_event(
@@ -1418,6 +1477,9 @@ async fn handle_display_command(
             Ok(DisplayEvent::BlankApplied { output })
         }
         DisplayCommand::SetGamma { output, red, green, blue } => {
+            if let Some(rejected) = authorize_privileged_display_op(source) {
+                return Ok(rejected);
+            }
             display_backend.set_gamma(&output, &red, &green, &blue)?;
             println!("service=displayd op=set_gamma event=success output={output}");
             Ok(DisplayEvent::GammaApplied { output })
@@ -2571,6 +2633,11 @@ trait RecordBackend {
 
 trait DisplayBackend {
     fn poll_output_events(&mut self) -> Result<Vec<BackendOutputEvent>> {
+        Ok(Vec::new())
+    }
+    fn poll_presentation_completions(
+        &mut self,
+    ) -> Result<Vec<(PresentationToken, PresentationCompletion)>> {
         Ok(Vec::new())
     }
     fn enumerate_outputs(&self) -> Result<Vec<OutputMode>>;
@@ -8641,5 +8708,26 @@ mod completion_tests {
         assert!(matches!(hydrated, DisplayEvent::SceneCommitted { commit_id: 42, .. }));
         assert!(state.pixel_transport.lookup(surface.pixel_transport.as_ref().unwrap()).is_some());
         assert_eq!(state.next_commit_id, 43);
+    }
+
+    #[test]
+    fn set_gamma_is_denied_for_non_privileged_roles_by_xwin_sec() {
+        for role in [
+            ServiceRole::X11Bridge,
+            ServiceRole::Waylandd,
+            ServiceRole::Compd,
+            ServiceRole::Lockd,
+            ServiceRole::Watchdog,
+        ] {
+            let rejected = authorize_privileged_display_op(role).expect("must deny");
+            match rejected {
+                DisplayEvent::Rejected { reason } => {
+                    assert!(reason.starts_with("XSB-0011:"), "unexpected reason: {reason}");
+                }
+                other => panic!("expected Rejected, got {other:?}"),
+            }
+        }
+        assert!(authorize_privileged_display_op(ServiceRole::Displayd).is_none());
+        assert!(authorize_privileged_display_op(ServiceRole::Sessiond).is_none());
     }
 }
