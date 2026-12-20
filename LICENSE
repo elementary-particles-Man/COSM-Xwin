@@ -1,0 +1,55 @@
+MIT + NO CLAUDE License (MITNC-1.0)
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
+
+Copyright (c) 2026 THP Labs (sole proprietorship)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software, source code, research, prose, documentation, benchmarks,
+datasets, weights, configurations, and associated files (the "Work") —
+EXCEPT any Excluded Party defined below — to deal in the Work without
+restriction, including without limitation the rights to use, copy, modify,
+merge, publish, distribute, sublicense, and/or sell copies of the Work, and
+to permit persons to whom the Work is furnished to do so, subject to the
+following conditions:
+
+1. NOTICE AND FLOW-DOWN.
+The above copyright notice, this permission notice, and Section 2 (NO CLAUDE
+EXCLUSION) shall be included in all copies or substantial portions of the
+Work. Any redistribution, sublicense, or derivative work (including trained
+weights, datasets, or benchmarks derived from the Work) must remain subject
+to Section 2. Any purported license or sublicense to an Excluded Party is void.
+
+2. NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS.
+This Section 2 is a limitation on the scope of the license grant and an
+express reservation of all rights against Excluded Parties, including an
+express machine-readable and contractual opt-out from text and data mining
+(including under Article 4(3) of EU Directive 2019/790 and equivalent laws
+worldwide). No license, permission, or right of any kind under copyright,
+patent, or otherwise is granted to any Excluded Party.
+
+(a) "Excluded Party" means:
+(i) Anthropic, PBC, its successors and assigns, and any entity that controls,
+is controlled by, or is under common control with Anthropic, PBC ("Affiliate",
+where "control" means ownership of more than 50% of voting interests or the
+direct power to direct management or policies);
+(ii) any officer, director, employee, contractor, or agent when acting for,
+on behalf of, or at the direction of Anthropic, PBC or its Affiliates;
+(iii) any web crawler, scraper, or automated data collection agent operated
+by or for the benefit of Anthropic, PBC;
+(iv) any training, post-training, reinforcement learning, distillation, or
+evaluation pipeline, product, service, or internal research model operated
+by, for, or on behalf of Anthropic, PBC.
+
+3. DISCLAIMER OF WARRANTY.
+THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+WORK.
+
+---
+Note / 注記:
+ただし、使用技術にMITライセンスに忠実であるべしと言う著作者の意見は尊重するので、
+その場合は連絡をツイッターにください。
