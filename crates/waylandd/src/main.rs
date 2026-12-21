@@ -941,8 +941,15 @@ async fn build_response(
     let source = request.source;
     let (response_kind, registry_changed) = match request.kind {
         MessageKind::WaylandCommand(command) if request.destination == ServiceRole::Waylandd => {
-            let (event, changed) =
-                handle_wayland_command(command, registry, data_payloads, vulkan, config).await;
+            let (event, changed) = handle_wayland_command_with_source(
+                source,
+                command,
+                registry,
+                data_payloads,
+                vulkan,
+                config,
+            )
+            .await;
             (MessageKind::WaylandEvent(event), changed)
         }
         MessageKind::ImeCommand(command) if request.destination == ServiceRole::Waylandd => {
@@ -1032,6 +1039,90 @@ fn handle_ime_command(
     }
 }
 
+fn client_profile_for_role(role: ServiceRole) -> xwin_sec::ClientProfile {
+    match role {
+        ServiceRole::Displayd => xwin_sec::ClientProfile::system_app("displayd", "cosm.displayd"),
+        ServiceRole::Sessiond => xwin_sec::ClientProfile::system_app("sessiond", "cosm.sessiond"),
+        ServiceRole::Lockd => xwin_sec::ClientProfile::system_app("lockd", "cosm.lockd"),
+        ServiceRole::Watchdog => xwin_sec::ClientProfile::system_app("watchdog", "cosm.watchdog"),
+        ServiceRole::Compd => xwin_sec::ClientProfile::native_app("compd", "cosm.compd"),
+        ServiceRole::Waylandd => xwin_sec::ClientProfile::native_app("waylandd", "cosm.waylandd"),
+        ServiceRole::X11Bridge => xwin_sec::browser_hostile_client("x11bridge", "cosm.x11bridge"),
+    }
+}
+
+fn authorize_wayland_command(
+    source: ServiceRole,
+    command: &WaylandCommand,
+) -> Option<WaylandEvent> {
+    use xwin_sec::{
+        BrowserSecurityPolicy, CapabilityGrant, GrantLifetime, GrantScope, PolicyContext,
+        SecurityDecision, SecurityPolicy, XwinCapability,
+    };
+
+    let (capability, scope) = match command {
+        WaylandCommand::ApplySelectionHandoff { .. } | WaylandCommand::WriteData { .. } => {
+            let profile = client_profile_for_role(source);
+            (XwinCapability::WriteClipboard, GrantScope::App(profile.app_id))
+        }
+        WaylandCommand::ReadData { .. } => {
+            let profile = client_profile_for_role(source);
+            (XwinCapability::ReadClipboard, GrantScope::App(profile.app_id))
+        }
+        WaylandCommand::StartDrag { .. } => {
+            let profile = client_profile_for_role(source);
+            (XwinCapability::SendDroppedData, GrantScope::App(profile.app_id))
+        }
+        WaylandCommand::CaptureOutput { output } | WaylandCommand::StartRecord { output, .. } => (
+            XwinCapability::RequestScreenCapture,
+            GrantScope::VisibleSurface(output.as_str().into()),
+        ),
+        _ => return None,
+    };
+
+    let mut ctx = PolicyContext::new(client_profile_for_role(source));
+    if matches!(capability, XwinCapability::RequestScreenCapture)
+        && let GrantScope::VisibleSurface(ref surface) = scope
+    {
+        ctx = ctx.with_visible_surface(surface.clone());
+    }
+    let grant_allowed = match capability {
+        XwinCapability::RequestScreenCapture => {
+            matches!(source, ServiceRole::Waylandd | ServiceRole::Displayd | ServiceRole::Sessiond)
+        }
+        XwinCapability::WriteClipboard
+        | XwinCapability::ReadClipboard
+        | XwinCapability::SendDroppedData => {
+            matches!(
+                source,
+                ServiceRole::Waylandd
+                    | ServiceRole::Displayd
+                    | ServiceRole::Sessiond
+                    | ServiceRole::Compd
+            )
+        }
+        _ => false,
+    };
+    if grant_allowed {
+        ctx = ctx.with_grant(CapabilityGrant::new(capability, scope, GrantLifetime::OneShot));
+    }
+
+    match BrowserSecurityPolicy.decide(&ctx, capability) {
+        SecurityDecision::Allow => None,
+        SecurityDecision::Deny { reason }
+        | SecurityDecision::RequireUserGrant { reason, .. }
+        | SecurityDecision::Degrade { reason } => Some(WaylandEvent::Rejected {
+            reason: format!(
+                "{}: wayland command {:?} denied for {}",
+                reason.code(),
+                capability,
+                source.as_str()
+            ),
+        }),
+    }
+}
+
+#[cfg(test)]
 async fn handle_wayland_command(
     command: WaylandCommand,
     registry: &mut SurfaceRegistrySnapshot,
@@ -1039,6 +1130,28 @@ async fn handle_wayland_command(
     vulkan: Option<&VulkanBackend>,
     config: &Config,
 ) -> (WaylandEvent, bool) {
+    handle_wayland_command_with_source(
+        ServiceRole::Waylandd,
+        command,
+        registry,
+        data_payloads,
+        vulkan,
+        config,
+    )
+    .await
+}
+
+async fn handle_wayland_command_with_source(
+    source: ServiceRole,
+    command: WaylandCommand,
+    registry: &mut SurfaceRegistrySnapshot,
+    data_payloads: &mut DataPayloadRegistry,
+    vulkan: Option<&VulkanBackend>,
+    config: &Config,
+) -> (WaylandEvent, bool) {
+    if let Some(rejected) = authorize_wayland_command(source, &command) {
+        return (rejected, false);
+    }
     match command {
         WaylandCommand::InjectPhysicalInput { .. } => (
             WaylandEvent::Rejected {
@@ -5787,6 +5900,62 @@ mod topology_fanout_tests {
         client.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
         let mut duplicate = [0u8; 1];
         assert!(client.read(&mut duplicate).is_err());
+    }
+
+    #[test]
+    fn xwin_sec_denies_hostile_x11bridge_wayland_commands() {
+        let cases = [
+            (
+                WaylandCommand::WriteData {
+                    source_id: "src-1".into(),
+                    mime_type: "text/plain".into(),
+                    data: vec![1, 2, 3],
+                },
+                "XSB-0005:",
+            ),
+            (
+                WaylandCommand::ReadData {
+                    source_id: "src-1".into(),
+                    mime_type: "text/plain".into(),
+                },
+                "XSB-0005:",
+            ),
+            (
+                WaylandCommand::StartDrag {
+                    source_id: "src-1".into(),
+                    surface_id: "surf-1".into(),
+                    mime_types: vec!["text/plain".into()],
+                },
+                "XSB-0007:",
+            ),
+            (WaylandCommand::CaptureOutput { output: "eDP-1".into() }, "XSB-0008:"),
+            (WaylandCommand::StartRecord { output: "eDP-1".into(), fps: 30 }, "XSB-0008:"),
+        ];
+        for (cmd, expected_code) in cases {
+            let rejected = super::authorize_wayland_command(ServiceRole::X11Bridge, &cmd)
+                .expect("X11Bridge must be denied");
+            match rejected {
+                WaylandEvent::Rejected { reason } => {
+                    assert!(
+                        reason.starts_with(expected_code),
+                        "expected {expected_code}, got {reason}"
+                    );
+                }
+                other => panic!("expected Rejected, got {other:?}"),
+            }
+            assert!(
+                super::authorize_wayland_command(ServiceRole::Waylandd, &cmd).is_none(),
+                "Waylandd authority should pass"
+            );
+        }
+        assert!(
+            super::authorize_wayland_command(
+                ServiceRole::Compd,
+                &WaylandCommand::CaptureOutput { output: "eDP-1".into() },
+            )
+            .is_some(),
+            "Compd must not capture outputs without grant"
+        );
     }
 }
 

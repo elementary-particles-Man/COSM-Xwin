@@ -1885,6 +1885,7 @@ dependencies = [
  "vulkan-backend",
  "waybroker-common",
  "wayland-wire",
+ "xwin-sec",
 ]
 
 [[package]]
