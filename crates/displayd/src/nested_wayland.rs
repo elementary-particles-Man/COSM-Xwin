@@ -223,6 +223,14 @@ impl NestedWaylandBackend {
         if self.buffer.busy {
             bail!("nested host buffer is still owned by compositor");
         }
+        if request.geometry.width != self.output.width
+            || request.geometry.height != self.output.height
+            || request.stride != self.output.stride
+            || request.format != self.output.format
+            || request.output_generation != self.output.output_generation
+        {
+            bail!("nested frame geometry/stride/format/generation mismatch");
+        }
         if request.pixels.len() != self.buffer.bytes.len() / 4 {
             bail!("nested frame pixel length mismatch");
         }
@@ -644,5 +652,25 @@ mod tests {
         let err = backend.stream.read(&mut buf);
         // On a closed peer, read returns Ok(0) immediately; verify we can still read without WouldBlock.
         assert!(!matches!(err, Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
+    fn publish_frame_rejects_mismatched_stride_format_or_generation() {
+        let (mut backend, _host) = mock_backend(2, 2);
+
+        let mut bad_stride = mock_frame(&backend.output, 1, 1);
+        bad_stride.stride += 4;
+        assert!(backend.submit_frame(bad_stride).is_err());
+
+        let mut bad_format = mock_frame(&backend.output, 2, 1);
+        bad_format.format = 0; // ARGB8888 != XRGB8888
+        assert!(backend.submit_frame(bad_format).is_err());
+
+        let mut bad_gen = mock_frame(&backend.output, 3, 1);
+        bad_gen.output_generation += 1;
+        assert!(backend.submit_frame(bad_gen).is_err());
+
+        assert!(!backend.buffer.busy);
+        assert!(backend.pending_callbacks.is_empty());
     }
 }

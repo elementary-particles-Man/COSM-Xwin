@@ -68,7 +68,9 @@ impl BrowserSecurityPolicy {
     fn allowed_for_user_app(ctx: &PolicyContext, capability: XwinCapability) -> SecurityDecision {
         match capability {
             XwinCapability::ReadOwnSurface => {
-                if Self::same_surface(ctx.source_surface.as_ref(), ctx.target_surface.as_ref()) {
+                if Self::same_surface(ctx.source_surface.as_ref(), ctx.target_surface.as_ref())
+                    && Self::owned_by_primary_surface(ctx, ctx.source_surface.as_ref())
+                {
                     SecurityDecision::Allow
                 } else {
                     SecurityDecision::Deny { reason: DecisionReason::CrossSurfaceReadDenied }
@@ -140,7 +142,9 @@ impl BrowserSecurityPolicy {
                 },
             },
             XwinCapability::ReceiveImeText => {
-                if Self::same_surface(ctx.focus_surface.as_ref(), ctx.source_surface.as_ref()) {
+                if Self::same_surface(ctx.focus_surface.as_ref(), ctx.source_surface.as_ref())
+                    && Self::owned_by_primary_surface(ctx, ctx.source_surface.as_ref())
+                {
                     SecurityDecision::Allow
                 } else {
                     SecurityDecision::Deny { reason: DecisionReason::ImeCrossWindowDenied }
@@ -193,6 +197,17 @@ impl BrowserSecurityPolicy {
         right: Option<&crate::client::SurfaceId>,
     ) -> bool {
         matches!((left, right), (Some(a), Some(b)) if a == b)
+    }
+
+    fn owned_by_primary_surface(
+        ctx: &PolicyContext,
+        surface: Option<&crate::client::SurfaceId>,
+    ) -> bool {
+        match (ctx.client.primary_surface.as_ref(), surface) {
+            (Some(primary), Some(candidate)) => primary == candidate,
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
     }
 }
 
@@ -392,6 +407,47 @@ mod tests {
         assert!(matches!(
             decision,
             SecurityDecision::Deny { reason: DecisionReason::CompositorPrivilegeDenied }
+        ));
+    }
+
+    #[test]
+    fn spoofed_native_app_with_trusted_system_cannot_use_compositor_privilege() {
+        let policy = BrowserSecurityPolicy;
+        let profile = ClientProfile {
+            client_id: ClientId::from("spoofed-1"),
+            app_id: AppId::from("org.example.spoofed"),
+            primary_surface: None,
+            kind: ClientKind::NativeApp,
+            trust: ClientTrust::TrustedSystem,
+        };
+        let ctx = PolicyContext::new(profile).with_grant(CapabilityGrant::new(
+            XwinCapability::RequestCompositorPrivilegedOperation,
+            GrantScope::Compositor,
+            GrantLifetime::OneShot,
+        ));
+        let decision = policy.decide(&ctx, XwinCapability::RequestCompositorPrivilegedOperation);
+        assert!(matches!(
+            decision,
+            SecurityDecision::Deny { reason: DecisionReason::CompositorPrivilegeDenied }
+        ));
+    }
+
+    #[test]
+    fn primary_surface_ownership_blocks_spoofed_read_own_and_ime() {
+        let policy = BrowserSecurityPolicy;
+        let profile = browser_hostile_client("renderer-1", "org.example.browser")
+            .with_primary_surface("own-surface");
+        let ctx = PolicyContext::new(profile)
+            .with_source_surface("victim-surface")
+            .with_target_surface("victim-surface")
+            .with_focus_surface("victim-surface");
+        assert!(matches!(
+            policy.decide(&ctx, XwinCapability::ReadOwnSurface),
+            SecurityDecision::Deny { reason: DecisionReason::CrossSurfaceReadDenied }
+        ));
+        assert!(matches!(
+            policy.decide(&ctx, XwinCapability::ReceiveImeText),
+            SecurityDecision::Deny { reason: DecisionReason::ImeCrossWindowDenied }
         ));
     }
 }

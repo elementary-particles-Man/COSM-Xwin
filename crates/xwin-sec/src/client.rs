@@ -150,6 +150,8 @@ impl ClientProfile {
         match (self.kind, self.trust) {
             (ClientKind::Browser, _) => ClientTrust::Hostile,
             (ClientKind::Unknown, _) => ClientTrust::Hostile,
+            (_, ClientTrust::Unknown) => ClientTrust::Hostile,
+            (ClientKind::NativeApp, ClientTrust::TrustedSystem) => ClientTrust::UserApp,
             _ => self.trust,
         }
     }
@@ -175,5 +177,27 @@ mod tests {
         let profile = ClientProfile::unknown("mystery-1", "org.example.unknown");
         assert_eq!(profile.kind, ClientKind::Unknown);
         assert!(profile.is_hostile_equivalent());
+    }
+
+    #[test]
+    fn spoofed_native_app_cannot_elevate_to_trusted_system() {
+        let spoofed = ClientProfile {
+            client_id: ClientId::from("attacker-1"),
+            app_id: AppId::from("org.example.attacker"),
+            primary_surface: None,
+            kind: ClientKind::NativeApp,
+            trust: ClientTrust::TrustedSystem,
+        };
+        assert_eq!(spoofed.effective_trust(), ClientTrust::UserApp);
+
+        let unknown_trust = ClientProfile {
+            client_id: ClientId::from("unknown-trust-1"),
+            app_id: AppId::from("org.example.unknown-trust"),
+            primary_surface: None,
+            kind: ClientKind::NativeApp,
+            trust: ClientTrust::Unknown,
+        };
+        assert_eq!(unknown_trust.effective_trust(), ClientTrust::Hostile);
+        assert!(unknown_trust.is_hostile_equivalent());
     }
 }

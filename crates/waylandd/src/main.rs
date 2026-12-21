@@ -953,8 +953,12 @@ async fn build_response(
             (MessageKind::WaylandEvent(event), changed)
         }
         MessageKind::ImeCommand(command) if request.destination == ServiceRole::Waylandd => {
-            let event = handle_ime_command(command, ime_state, ime_backend);
-            (MessageKind::ImeEvent(event), false)
+            if let Some(rejected) = authorize_ime_command(source, &command) {
+                (MessageKind::ImeEvent(rejected), false)
+            } else {
+                let event = handle_ime_command(command, ime_state, ime_backend);
+                (MessageKind::ImeEvent(event), false)
+            }
         }
         MessageKind::WaylandCommand(_) | MessageKind::ImeCommand(_) => (
             MessageKind::WaylandEvent(WaylandEvent::Rejected {
@@ -1051,6 +1055,25 @@ fn client_profile_for_role(role: ServiceRole) -> xwin_sec::ClientProfile {
     }
 }
 
+fn authorize_ime_command(source: ServiceRole, command: &ImeCommand) -> Option<ImeEvent> {
+    if matches!(command, ImeCommand::GetImeStatus) {
+        return None;
+    }
+    if matches!(
+        source,
+        ServiceRole::Waylandd | ServiceRole::Displayd | ServiceRole::Sessiond | ServiceRole::Compd
+    ) {
+        return None;
+    }
+    Some(ImeEvent::Rejected {
+        reason: format!(
+            "{}: ime command denied for {}",
+            xwin_sec::DecisionReason::ImeCrossWindowDenied.code(),
+            source.as_str()
+        ),
+    })
+}
+
 fn authorize_wayland_command(
     source: ServiceRole,
     command: &WaylandCommand,
@@ -1073,11 +1096,44 @@ fn authorize_wayland_command(
             let profile = client_profile_for_role(source);
             (XwinCapability::SendDroppedData, GrantScope::App(profile.app_id))
         }
-        WaylandCommand::CaptureOutput { output } | WaylandCommand::StartRecord { output, .. } => (
+        WaylandCommand::DragEnter { .. }
+        | WaylandCommand::DragMotion { .. }
+        | WaylandCommand::DragDrop
+        | WaylandCommand::DragLeave
+        | WaylandCommand::DragCancel => {
+            let profile = client_profile_for_role(source);
+            (XwinCapability::ReceiveDroppedData, GrantScope::App(profile.app_id))
+        }
+        WaylandCommand::CaptureOutput { output }
+        | WaylandCommand::StartRecord { output, .. }
+        | WaylandCommand::StopRecord { output } => (
             XwinCapability::RequestScreenCapture,
             GrantScope::VisibleSurface(output.as_str().into()),
         ),
-        _ => return None,
+        WaylandCommand::GetSurfaceRegistry => (
+            XwinCapability::ReadOtherSurface,
+            GrantScope::Surface("registry".into()),
+        ),
+        WaylandCommand::InjectRelativePointerMotion { surface_id, .. } => {
+            if matches!(
+                source,
+                ServiceRole::Waylandd
+                    | ServiceRole::Displayd
+                    | ServiceRole::Sessiond
+                    | ServiceRole::Compd
+            ) {
+                return None;
+            }
+            return Some(WaylandEvent::Rejected {
+                reason: format!(
+                    "{}: relative pointer injection denied for {} on {}",
+                    xwin_sec::DecisionReason::GlobalInputDenied.code(),
+                    source.as_str(),
+                    surface_id
+                ),
+            });
+        }
+        WaylandCommand::InjectPhysicalInput { .. } => return None,
     };
 
     let mut ctx = PolicyContext::new(client_profile_for_role(source));
@@ -1086,13 +1142,19 @@ fn authorize_wayland_command(
     {
         ctx = ctx.with_visible_surface(surface.clone());
     }
+    if matches!(capability, XwinCapability::ReadOtherSurface)
+        && let GrantScope::Surface(ref surface) = scope
+    {
+        ctx = ctx.with_target_surface(surface.clone());
+    }
     let grant_allowed = match capability {
         XwinCapability::RequestScreenCapture => {
             matches!(source, ServiceRole::Waylandd | ServiceRole::Displayd | ServiceRole::Sessiond)
         }
         XwinCapability::WriteClipboard
         | XwinCapability::ReadClipboard
-        | XwinCapability::SendDroppedData => {
+        | XwinCapability::SendDroppedData
+        | XwinCapability::ReceiveDroppedData => {
             matches!(
                 source,
                 ServiceRole::Waylandd
@@ -1101,6 +1163,7 @@ fn authorize_wayland_command(
                     | ServiceRole::Compd
             )
         }
+        XwinCapability::ReadOtherSurface => !matches!(source, ServiceRole::X11Bridge),
         _ => false,
     };
     if grant_allowed {
@@ -5930,6 +5993,9 @@ mod topology_fanout_tests {
             ),
             (WaylandCommand::CaptureOutput { output: "eDP-1".into() }, "XSB-0008:"),
             (WaylandCommand::StartRecord { output: "eDP-1".into(), fps: 30 }, "XSB-0008:"),
+            (WaylandCommand::StopRecord { output: "eDP-1".into() }, "XSB-0008:"),
+            (WaylandCommand::DragDrop, "XSB-0007:"),
+            (WaylandCommand::GetSurfaceRegistry, "XSB-0003:"),
         ];
         for (cmd, expected_code) in cases {
             let rejected = super::authorize_wayland_command(ServiceRole::X11Bridge, &cmd)
@@ -5955,6 +6021,50 @@ mod topology_fanout_tests {
             )
             .is_some(),
             "Compd must not capture outputs without grant"
+        );
+        assert!(
+            super::authorize_wayland_command(
+                ServiceRole::X11Bridge,
+                &WaylandCommand::InjectRelativePointerMotion {
+                    surface_id: "surf-1".into(),
+                    dx: 1.0,
+                    dy: 2.0,
+                    dx_unaccel: 1.0,
+                    dy_unaccel: 2.0,
+                    timestamp: 1,
+                },
+            )
+            .is_some(),
+            "X11Bridge must not inject relative pointer motion"
+        );
+        assert!(
+            super::authorize_ime_command(
+                ServiceRole::X11Bridge,
+                &ImeCommand::CommitString { text: "spoof".into() },
+            )
+            .is_some(),
+            "X11Bridge must not commit IME text"
+        );
+        assert!(
+            super::authorize_ime_command(
+                ServiceRole::Lockd,
+                &ImeCommand::SetImeBridgeMode { mode: ImeBridgeMode::Disabled },
+            )
+            .is_some(),
+            "Lockd must not mutate IME bridge mode"
+        );
+        assert!(
+            super::authorize_ime_command(
+                ServiceRole::Waylandd,
+                &ImeCommand::CommitString { text: "ok".into() },
+            )
+            .is_none(),
+            "Waylandd authority should pass IME command"
+        );
+        assert!(
+            super::authorize_ime_command(ServiceRole::X11Bridge, &ImeCommand::GetImeStatus)
+                .is_none(),
+            "GetImeStatus stays readable"
         );
     }
 }

@@ -613,10 +613,7 @@ mod tests {
         let decision = policy.decide(&ctx, XwinCapability::RequestScreenCapture);
         assert!(matches!(
             decision,
-            SecurityDecision::RequireUserGrant {
-                reason: DecisionReason::ScreenCaptureRequiresVisibleGrant,
-                ..
-            }
+            SecurityDecision::Deny { reason: DecisionReason::ScreenCaptureRequiresVisibleGrant }
         ));
     }
 }
