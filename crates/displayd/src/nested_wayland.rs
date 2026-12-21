@@ -34,9 +34,12 @@ const XDG_SURFACE: u32 = 8;
 const TOPLEVEL: u32 = 9;
 const POOL: u32 = 10;
 const BUFFER: u32 = 11;
+const BUFFER_1: u32 = 12;
+const POOL_1: u32 = 13;
 
 #[derive(Debug)]
 struct ShmBuffer {
+    buffer_id: u32,
     file: File,
     bytes: Vec<u8>,
     busy: bool,
@@ -45,7 +48,7 @@ struct ShmBuffer {
 pub(super) struct NestedWaylandBackend {
     stream: UnixStream,
     output: OutputGeometry,
-    buffer: ShmBuffer,
+    buffers: [ShmBuffer; 2],
     next_frame: u64,
     pending: Option<FramePublication>,
     configured: bool,
@@ -92,15 +95,6 @@ impl NestedWaylandBackend {
         let height = 720u32;
         let stride = width.checked_mul(4).context("nested stride overflow")?;
         let len = usize::try_from(stride.checked_mul(height).context("nested buffer overflow")?)?;
-        let file = create_memfd(len)?;
-        let mut buffer = ShmBuffer { file, bytes: vec![0; len], busy: false };
-        create_shm_objects(&mut stream, &buffer.file, len, width, height, stride)?;
-        send(&mut stream, SURFACE, 1, &quad(BUFFER, 0, 0))?;
-        send(&mut stream, SURFACE, 2, &rect(0, 0, width, height))?;
-        send(&mut stream, SURFACE, 6, &[])?;
-        stream.flush()?;
-        buffer.busy = true;
-
         let geometry = OutputGeometry {
             output_id: "nested-wayland-0".into(),
             width,
@@ -111,10 +105,23 @@ impl NestedWaylandBackend {
             origin_y: 0,
             output_generation: 1,
         };
+        let file0 = create_memfd(len)?;
+        let file1 = create_memfd(len)?;
+        let mut buffer0 =
+            ShmBuffer { buffer_id: BUFFER, file: file0, bytes: vec![0; len], busy: false };
+        let buffer1 =
+            ShmBuffer { buffer_id: BUFFER_1, file: file1, bytes: vec![0; len], busy: false };
+        create_shm_objects(&mut stream, POOL, BUFFER, &buffer0.file, len, &geometry)?;
+        create_shm_objects(&mut stream, POOL_1, BUFFER_1, &buffer1.file, len, &geometry)?;
+        send(&mut stream, SURFACE, 1, &quad(buffer0.buffer_id, 0, 0))?;
+        send(&mut stream, SURFACE, 2, &rect(0, 0, width, height))?;
+        send(&mut stream, SURFACE, 6, &[])?;
+        stream.flush()?;
+        buffer0.busy = true;
         Ok(Self {
             stream,
             output: geometry.clone(),
-            buffer,
+            buffers: [buffer0, buffer1],
             next_frame: 1,
             pending: None,
             configured: true,
@@ -176,8 +183,11 @@ impl NestedWaylandBackend {
                         }
                         let object = LittleEndian::read_u32(&self.event_bytes[at..at + 4]);
                         let opcode = word & 0xffff;
-                        if object == BUFFER && opcode == 0 {
-                            self.buffer.busy = false;
+                        if opcode == 0
+                            && let Some(slot) =
+                                self.buffers.iter_mut().find(|buf| buf.buffer_id == object)
+                        {
+                            slot.busy = false;
                             println!(
                                 "service=displayd op=nested_wayland event=buffer_release object_id={object}"
                             );
@@ -220,9 +230,9 @@ impl NestedWaylandBackend {
             bail!("nested output is not configured");
         }
         self.drain_host_events()?;
-        if self.buffer.busy {
-            bail!("nested host buffer is still owned by compositor");
-        }
+        let Some(slot_idx) = self.buffers.iter().position(|buf| !buf.busy) else {
+            bail!("all nested host buffers are still owned by compositor");
+        };
         if request.geometry.width != self.output.width
             || request.geometry.height != self.output.height
             || request.stride != self.output.stride
@@ -231,16 +241,19 @@ impl NestedWaylandBackend {
         {
             bail!("nested frame geometry/stride/format/generation mismatch");
         }
-        if request.pixels.len() != self.buffer.bytes.len() / 4 {
+        let buffer_id = self.buffers[slot_idx].buffer_id;
+        let expected_pixels = self.buffers[slot_idx].bytes.len() / 4;
+        if request.pixels.len() != expected_pixels {
             bail!("nested frame pixel length mismatch");
         }
         for (index, pixel) in request.pixels.iter().enumerate() {
-            self.buffer.bytes[index * 4..index * 4 + 4].copy_from_slice(&pixel.to_le_bytes());
+            self.buffers[slot_idx].bytes[index * 4..index * 4 + 4]
+                .copy_from_slice(&pixel.to_le_bytes());
         }
-        self.buffer.file.write_all_at(&self.buffer.bytes, 0)?;
-        let mut reread = vec![0u8; self.buffer.bytes.len()];
-        self.buffer.file.read_exact_at(&mut reread, 0)?;
-        if reread != self.buffer.bytes {
+        self.buffers[slot_idx].file.write_all_at(&self.buffers[slot_idx].bytes, 0)?;
+        let mut reread = vec![0u8; self.buffers[slot_idx].bytes.len()];
+        self.buffers[slot_idx].file.read_exact_at(&mut reread, 0)?;
+        if reread != self.buffers[slot_idx].bytes {
             bail!("nested SHM reread did not match submitted pixels");
         }
         let digest = Sha256::digest(&reread);
@@ -251,16 +264,16 @@ impl NestedWaylandBackend {
         );
         let callback_id = self.alloc_callback_id()?;
         send(&mut self.stream, SURFACE, 3, &u32v(callback_id))?;
-        send(&mut self.stream, SURFACE, 1, &quad(BUFFER, 0, 0))?;
+        send(&mut self.stream, SURFACE, 1, &quad(buffer_id, 0, 0))?;
         send(&mut self.stream, SURFACE, 2, &rect(0, 0, self.output.width, self.output.height))?;
         send(&mut self.stream, SURFACE, 6, &[])?;
         self.stream.flush()?;
-        self.buffer.busy = true;
+        self.buffers[slot_idx].busy = true;
         if let Some(token) = token {
             self.pending_callbacks.insert(callback_id, token);
         }
         println!(
-            "service=displayd op=nested_wayland event=frame_commit callback_id={callback_id} buffer_id={BUFFER} frame_id={} generation={} presentation_supported={}",
+            "service=displayd op=nested_wayland event=frame_commit callback_id={callback_id} buffer_id={buffer_id} frame_id={} generation={} presentation_supported={}",
             request.frame_id, request.scene_generation, self.presentation_supported
         );
         self.pending = Some(request);
@@ -410,14 +423,14 @@ fn bind_global(
 }
 fn create_shm_objects(
     stream: &mut UnixStream,
+    pool_id: u32,
+    buffer_id: u32,
     file: &File,
     len: usize,
-    width: u32,
-    height: u32,
-    stride: u32,
+    geometry: &OutputGeometry,
 ) -> Result<()> {
     let mut p = Vec::new();
-    p.extend_from_slice(&POOL.to_le_bytes());
+    p.extend_from_slice(&pool_id.to_le_bytes());
     p.extend_from_slice(&(len as u32).to_le_bytes());
     let msg = wayland_wire::codec::encode_message(&WaylandMessage::new(
         WaylandObjectId(SHM),
@@ -428,15 +441,15 @@ fn create_shm_objects(
     println!(
         "service=displayd op=nested_wayland event=shm_fd_transfer fd={} pool_id={} buffer_id={} size={}",
         file.as_raw_fd(),
-        POOL,
-        BUFFER,
+        pool_id,
+        buffer_id,
         len
     );
     let mut b = Vec::new();
-    for v in [BUFFER, 0, width, height, stride, 1] {
+    for v in [buffer_id, 0, geometry.width, geometry.height, geometry.stride, 1] {
         b.extend_from_slice(&v.to_le_bytes());
     }
-    send(stream, POOL, 0, &b)
+    send(stream, pool_id, 0, &b)
 }
 fn create_memfd(len: usize) -> Result<File> {
     let name = std::ffi::CString::new("cosm-nested-wayland")?;
@@ -549,7 +562,8 @@ mod tests {
         server.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let stride = width * 4;
         let len = (stride * height) as usize;
-        let file = create_memfd(len).unwrap();
+        let file0 = create_memfd(len).unwrap();
+        let file1 = create_memfd(len).unwrap();
         let geometry = OutputGeometry {
             output_id: "nested-wayland-0".into(),
             width,
@@ -563,7 +577,10 @@ mod tests {
         let backend = NestedWaylandBackend {
             stream: client,
             output: geometry,
-            buffer: ShmBuffer { file, bytes: vec![0; len], busy: false },
+            buffers: [
+                ShmBuffer { buffer_id: BUFFER, file: file0, bytes: vec![0; len], busy: false },
+                ShmBuffer { buffer_id: BUFFER_1, file: file1, bytes: vec![0; len], busy: false },
+            ],
             next_frame: 1,
             pending: None,
             configured: true,
@@ -608,7 +625,8 @@ mod tests {
         assert_eq!(token.sequence, 1);
         assert_eq!(token.frame_id, 1);
         assert_eq!(token.backend_instance_id, 7);
-        assert!(backend.buffer.busy);
+        assert!(backend.buffers[0].busy);
+        assert!(!backend.buffers[1].busy);
 
         // Unregistered object id >= 20 with opcode 0 must not fabricate completion.
         send_event(&mut host, 99, 0, &u32v(1234));
@@ -623,13 +641,24 @@ mod tests {
         send_event(&mut host, 20, 0, &u32v(1236));
         assert!(backend.poll_presentation_completions().unwrap().is_empty());
 
-        // Host buffer release unblocks the next submission.
-        send_event(&mut host, BUFFER, 0, &[]);
+        // Double buffer: frame 2 submits on slot 1 before slot 0 is released.
         let token2 = backend
             .submit_frame(mock_frame(&backend.output, 2, 6))
-            .expect("submit frame 2 after release");
+            .expect("submit frame 2 on second buffer");
         assert_eq!(token2.sequence, 2);
         assert_eq!(token2.frame_id, 2);
+        assert!(backend.buffers[0].busy && backend.buffers[1].busy);
+
+        // With both buffers owned by compositor, frame 3 must fail closed.
+        assert!(backend.submit_frame(mock_frame(&backend.output, 3, 7)).is_err());
+
+        // Releasing only BUFFER frees slot 0 while keeping slot 1 busy.
+        send_event(&mut host, BUFFER, 0, &[]);
+        let token3 = backend
+            .submit_frame(mock_frame(&backend.output, 3, 7))
+            .expect("submit frame 3 after slot 0 release");
+        assert_eq!(token3.sequence, 3);
+        assert!(backend.buffers[0].busy && backend.buffers[1].busy);
     }
 
     #[test]
@@ -670,7 +699,7 @@ mod tests {
         bad_gen.output_generation += 1;
         assert!(backend.submit_frame(bad_gen).is_err());
 
-        assert!(!backend.buffer.busy);
+        assert!(!backend.buffers[0].busy && !backend.buffers[1].busy);
         assert!(backend.pending_callbacks.is_empty());
     }
 }

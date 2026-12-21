@@ -4172,6 +4172,7 @@ fn commit_production_scene(
     }
     match feedback.kind {
         MessageKind::DisplayEvent(event @ DisplayEvent::FramePresented { .. }) => Ok(event),
+        MessageKind::DisplayEvent(event @ DisplayEvent::PresentationSkipped { .. }) => Ok(event),
         MessageKind::DisplayEvent(DisplayEvent::Rejected { reason }) => Err(
             CommitProductionSceneError::Fatal(anyhow::anyhow!("presentation rejected: {reason}")),
         ),

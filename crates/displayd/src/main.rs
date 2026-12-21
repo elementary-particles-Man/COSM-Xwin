@@ -50,6 +50,7 @@ const MAX_SINGLE_PIXEL_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DAMAGE_RECTS: usize = 4096;
 const MAX_PRESENTATION_OBLIGATIONS: usize = 4096;
 const MAX_PRESENTATION_FEEDBACKS: usize = 4096;
+const MAX_PRESENTATION_SKIPPED: usize = 4096;
 const MAX_ACTIVE_RECORDINGS: usize = MAX_OUTPUTS;
 const MAX_OUTPUT_DIMENSION: u32 = 32_768;
 const MAX_OUTPUT_FRAMEBUFFER_BYTES: usize = 512 * 1024 * 1024;
@@ -911,6 +912,100 @@ async fn build_response(
 
 // Keep renderer, capture, recording, and publication dependencies separate.
 #[allow(clippy::too_many_arguments)]
+fn authorize_display_command(
+    source: ServiceRole,
+    command: &DisplayCommand,
+) -> Option<DisplayEvent> {
+    use xwin_sec::{
+        BrowserSecurityPolicy, CapabilityGrant, GrantLifetime, GrantScope, PolicyContext,
+        SecurityDecision, SecurityPolicy, XwinCapability,
+    };
+
+    match command {
+        DisplayCommand::SetGamma { .. } => authorize_privileged_display_op(source),
+        DisplayCommand::SetMode { .. }
+        | DisplayCommand::SecureBlank { .. }
+        | DisplayCommand::ResumeBegin => {
+            let mut ctx = PolicyContext::new(client_profile_for_role(source));
+            if matches!(
+                source,
+                ServiceRole::Displayd
+                    | ServiceRole::Sessiond
+                    | ServiceRole::Compd
+                    | ServiceRole::Lockd
+            ) {
+                ctx = ctx.with_grant(CapabilityGrant::new(
+                    XwinCapability::RequestCompositorPrivilegedOperation,
+                    GrantScope::Compositor,
+                    GrantLifetime::OneShot,
+                ));
+            }
+            match BrowserSecurityPolicy
+                .decide(&ctx, XwinCapability::RequestCompositorPrivilegedOperation)
+            {
+                SecurityDecision::Allow => None,
+                SecurityDecision::Deny { reason }
+                | SecurityDecision::RequireUserGrant { reason, .. }
+                | SecurityDecision::Degrade { reason } => Some(DisplayEvent::Rejected {
+                    reason: format!(
+                        "{}: privileged display command denied for {}",
+                        reason.code(),
+                        source.as_str()
+                    ),
+                }),
+            }
+        }
+        DisplayCommand::CaptureOutput { output }
+        | DisplayCommand::StartRecord { output, .. }
+        | DisplayCommand::StopRecord { output } => {
+            let mut ctx = PolicyContext::new(client_profile_for_role(source))
+                .with_visible_surface(output.as_str());
+            if matches!(
+                source,
+                ServiceRole::Displayd
+                    | ServiceRole::Sessiond
+                    | ServiceRole::Waylandd
+                    | ServiceRole::Compd
+            ) {
+                ctx = ctx.with_grant(CapabilityGrant::new(
+                    XwinCapability::RequestScreenCapture,
+                    GrantScope::VisibleSurface(output.as_str().into()),
+                    GrantLifetime::OneShot,
+                ));
+            }
+            match BrowserSecurityPolicy.decide(&ctx, XwinCapability::RequestScreenCapture) {
+                SecurityDecision::Allow => None,
+                SecurityDecision::Deny { reason }
+                | SecurityDecision::RequireUserGrant { reason, .. }
+                | SecurityDecision::Degrade { reason } => Some(DisplayEvent::Rejected {
+                    reason: format!(
+                        "{}: display capture denied for {}",
+                        reason.code(),
+                        source.as_str()
+                    ),
+                }),
+            }
+        }
+        DisplayCommand::SetPointerConstraints { .. } => {
+            if matches!(
+                source,
+                ServiceRole::Displayd | ServiceRole::Sessiond | ServiceRole::Compd
+            ) {
+                return None;
+            }
+            Some(DisplayEvent::Rejected {
+                reason: format!(
+                    "{}: pointer constraints denied for {}",
+                    xwin_sec::DecisionReason::GlobalInputDenied.code(),
+                    source.as_str()
+                ),
+            })
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_display_command(
     command: DisplayCommand,
     source: ServiceRole,
@@ -922,6 +1017,9 @@ async fn handle_display_command(
     record_backend: &mut dyn RecordBackend,
     display_backend: &mut dyn DisplayBackend,
 ) -> Result<DisplayEvent> {
+    if let Some(rejected) = authorize_display_command(source, &command) {
+        return Ok(rejected);
+    }
     match command {
         DisplayCommand::GetLiveness => Ok(DisplayEvent::Liveness { responsive: true }),
         DisplayCommand::GetReadiness => {
@@ -1447,9 +1545,11 @@ async fn handle_display_command(
                 Ok(DisplayEvent::Rejected {
                     reason: format!("presentation is still pending for commit_id {commit_id}"),
                 })
+            } else if let Some(reason) = state.presentation_skipped.get(&commit_id) {
+                Ok(DisplayEvent::PresentationSkipped { commit_id, reason: reason.clone() })
             } else {
                 Ok(DisplayEvent::Rejected {
-                    reason: format!("no presentation obligation for commit_id {commit_id}"),
+                    reason: format!("unknown presentation commit_id {commit_id}"),
                 })
             }
         }
@@ -1914,6 +2014,16 @@ fn insert_bounded_feedback(state: &mut DisplayState, commit_id: u64, feedback: D
     state.presentation_feedbacks.insert(commit_id, feedback);
 }
 
+fn insert_bounded_skipped(state: &mut DisplayState, commit_id: u64, reason: String) {
+    while state.presentation_skipped.len() >= MAX_PRESENTATION_SKIPPED {
+        let Some(oldest) = state.presentation_skipped.keys().next().copied() else {
+            break;
+        };
+        state.presentation_skipped.remove(&oldest);
+    }
+    state.presentation_skipped.insert(commit_id, reason);
+}
+
 fn monotonic_now_ns() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     let start = START.get_or_init(Instant::now);
@@ -2121,6 +2231,7 @@ fn handle_scene_acceptance(
     }
 
     if !required_outputs.is_empty() {
+        state.presentation_skipped.remove(&commit_id);
         state.presentation_obligations.insert(
             commit_id,
             PresentationObligation {
@@ -2129,6 +2240,12 @@ fn handle_scene_acceptance(
                 required_outputs,
                 presented_outputs: BTreeSet::new(),
             },
+        );
+    } else {
+        insert_bounded_skipped(
+            state,
+            commit_id,
+            "no presentation obligation (no buffer or no damage)".into(),
         );
     }
     state.presentation_feedbacks.remove(&commit_id);
@@ -2465,6 +2582,7 @@ struct DisplayState {
     pointer_constraints: HashMap<String, waybroker_common::PointerConstraints>,
     presentation_feedbacks: HashMap<u64, DisplayEvent>,
     presentation_obligations: BTreeMap<u64, PresentationObligation>,
+    presentation_skipped: BTreeMap<u64, String>,
     #[cfg_attr(not(test), allow(dead_code))]
     zero_damage_skipped_count: u64,
     direct_scanout_count: u64,
@@ -3887,6 +4005,7 @@ impl DisplayState {
         if new_epoch == self.display_epoch {
             self.reconciliation_state = DisplayReconciliationState::Recovering;
             self.presentation_feedbacks.clear();
+            self.presentation_skipped.clear();
             return Ok(());
         }
         self.display_epoch = new_epoch;
@@ -3894,6 +4013,7 @@ impl DisplayState {
         self.outputs.clear();
         self.backend_sequences.clear();
         self.presentation_feedbacks.clear();
+        self.presentation_skipped.clear();
         Ok(())
     }
 
@@ -3940,6 +4060,7 @@ impl DisplayState {
             pointer_constraints: HashMap::new(),
             presentation_feedbacks: HashMap::new(),
             presentation_obligations: BTreeMap::new(),
+            presentation_skipped: BTreeMap::new(),
             zero_damage_skipped_count: 0,
             direct_scanout_count: 0,
             composition_frame_count: 0,
@@ -4026,6 +4147,7 @@ impl DisplayState {
             pointer_constraints: HashMap::new(),
             presentation_feedbacks: HashMap::new(),
             presentation_obligations: BTreeMap::new(),
+            presentation_skipped: BTreeMap::new(),
             zero_damage_skipped_count: 0,
             direct_scanout_count: 0,
             composition_frame_count: 0,
@@ -5726,7 +5848,7 @@ mod tests {
         if let DisplayEvent::SceneCommitted { commit_id, .. } = commit_result {
             assert_eq!(commit_id, 1);
 
-            // No frame was scheduled for an empty scene, so feedback remains pending.
+            // No frame was scheduled for an empty scene, so feedback reports PresentationSkipped.
             let feedback_result = handle_display_command(
                 DisplayCommand::GetPresentationFeedback { commit_id: 1 },
                 ServiceRole::Waylandd,
@@ -5741,7 +5863,27 @@ mod tests {
             .await
             .expect("handle feedback query");
 
-            assert!(matches!(feedback_result, DisplayEvent::Rejected { .. }));
+            assert!(matches!(
+                feedback_result,
+                DisplayEvent::PresentationSkipped { commit_id: 1, .. }
+            ));
+
+            // Unknown commit IDs remain distinct and fail closed as Rejected.
+            let unknown_feedback = handle_display_command(
+                DisplayCommand::GetPresentationFeedback { commit_id: 99 },
+                ServiceRole::Waylandd,
+                &config,
+                &mut state,
+                None,
+                &mut clock,
+                &capture_backend,
+                &mut record_backend,
+                &mut display_backend,
+            )
+            .await
+            .expect("handle unknown feedback query");
+
+            assert!(matches!(unknown_feedback, DisplayEvent::Rejected { .. }));
         } else {
             panic!("Expected SceneCommitted");
         }
@@ -8729,5 +8871,84 @@ mod completion_tests {
         }
         assert!(authorize_privileged_display_op(ServiceRole::Displayd).is_none());
         assert!(authorize_privileged_display_op(ServiceRole::Sessiond).is_none());
+    }
+
+    #[test]
+    fn presentation_skipped_is_bounded_and_cleared_on_restart() {
+        let mut state = DisplayState::new_test();
+        for commit_id in 1..=(MAX_PRESENTATION_SKIPPED as u64 + 13) {
+            insert_bounded_skipped(&mut state, commit_id, "no buffer".into());
+        }
+        assert_eq!(state.presentation_skipped.len(), MAX_PRESENTATION_SKIPPED);
+        assert!(!state.presentation_skipped.contains_key(&1));
+        assert!(state.presentation_skipped.contains_key(&(MAX_PRESENTATION_SKIPPED as u64 + 13)));
+
+        let epoch = state.display_epoch;
+        state.begin_restart(epoch).unwrap();
+        assert!(state.presentation_skipped.is_empty());
+
+        insert_bounded_skipped(&mut state, 99, "no damage".into());
+        state.begin_restart(epoch + 1).unwrap();
+        assert!(state.presentation_skipped.is_empty());
+    }
+
+    #[test]
+    fn authorize_display_command_denies_hostile_x11bridge() {
+        let cases = [
+            (
+                DisplayCommand::SetGamma {
+                    output: "eDP-1".into(),
+                    red: vec![0],
+                    green: vec![0],
+                    blue: vec![0],
+                },
+                "XSB-0011:",
+            ),
+            (
+                DisplayCommand::SetMode {
+                    output: "eDP-1".into(),
+                    mode: OutputMode {
+                        name: "eDP-1".into(),
+                        width: 1280,
+                        height: 720,
+                        refresh_hz: 60,
+                    },
+                },
+                "XSB-0011:",
+            ),
+            (DisplayCommand::SecureBlank { output: Some("eDP-1".into()) }, "XSB-0011:"),
+            (DisplayCommand::ResumeBegin, "XSB-0011:"),
+            (DisplayCommand::CaptureOutput { output: "eDP-1".into() }, "XSB-0008:"),
+            (DisplayCommand::StartRecord { output: "eDP-1".into(), fps: 30 }, "XSB-0008:"),
+            (DisplayCommand::StopRecord { output: "eDP-1".into() }, "XSB-0008:"),
+            (
+                DisplayCommand::SetPointerConstraints {
+                    output: "eDP-1".into(),
+                    constraints: waybroker_common::PointerConstraints::None,
+                },
+                "XSB-0004:",
+            ),
+        ];
+        for (cmd, expected_code) in cases {
+            let rejected = authorize_display_command(ServiceRole::X11Bridge, &cmd)
+                .expect("X11Bridge must be denied");
+            match rejected {
+                DisplayEvent::Rejected { reason } => {
+                    assert!(
+                        reason.starts_with(expected_code),
+                        "expected {expected_code}, got {reason}"
+                    );
+                }
+                other => panic!("expected Rejected, got {other:?}"),
+            }
+            assert!(
+                authorize_display_command(ServiceRole::Displayd, &cmd).is_none(),
+                "Displayd authority should pass"
+            );
+            assert!(
+                authorize_display_command(ServiceRole::Sessiond, &cmd).is_none(),
+                "Sessiond authority should pass"
+            );
+        }
     }
 }

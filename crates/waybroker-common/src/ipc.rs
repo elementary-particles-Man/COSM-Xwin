@@ -321,6 +321,10 @@ pub enum DisplayEvent {
         seq: u64,
         flags: u32,
     },
+    PresentationSkipped {
+        commit_id: u64,
+        reason: String,
+    },
     BlankApplied {
         output: Option<String>,
     },
@@ -647,6 +651,18 @@ mod readiness_tests {
         let decoded: (PresentationToken, PresentationCompletion) =
             serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, (token, completion));
+    }
+
+    #[test]
+    fn presentation_skipped_round_trips_without_becoming_presented() {
+        let event = DisplayEvent::PresentationSkipped {
+            commit_id: 42,
+            reason: "no presentation obligation (no buffer or no damage)".into(),
+        };
+        let encoded = serde_json::to_string(&event).unwrap();
+        let decoded: DisplayEvent = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, event);
+        assert!(!matches!(decoded, DisplayEvent::FramePresented { .. }));
     }
 
     #[test]
