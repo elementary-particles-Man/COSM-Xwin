@@ -3665,6 +3665,7 @@ struct CanonicalSceneState {
     generation: u64,
     clients: std::collections::BTreeMap<u64, Vec<SurfaceSnapshot>>,
     pending: Option<PendingCanonicalCommit>,
+    last_accepted_generation: u64,
     last_presented_generation: u64,
     last_presentation: Option<DisplayEvent>,
     retry_delay: Duration,
@@ -3677,11 +3678,45 @@ impl Default for CanonicalSceneState {
             generation: 0,
             clients: BTreeMap::new(),
             pending: None,
+            last_accepted_generation: 0,
             last_presented_generation: 0,
             last_presentation: None,
             retry_delay: SCENE_RETRY_INITIAL,
             next_retry_at: None,
         }
+    }
+}
+
+fn record_scene_commit_outcome(
+    scene: &mut CanonicalSceneState,
+    generation: u64,
+    event: &DisplayEvent,
+) {
+    if scene
+        .pending
+        .as_ref()
+        .map(|pending| should_clear_pending_commit(generation, pending.generation))
+        .unwrap_or(false)
+    {
+        scene.pending = None;
+    }
+    if generation > scene.last_accepted_generation {
+        scene.last_accepted_generation = generation;
+    }
+    if matches!(event, DisplayEvent::FramePresented { .. })
+        && generation >= scene.last_presented_generation
+    {
+        scene.last_presented_generation = generation;
+        scene.last_presentation = Some(event.clone());
+    }
+    reset_scene_retry(scene);
+}
+
+fn classify_presentation_rejection(reason: String) -> CommitProductionSceneError {
+    if reason.contains("still pending") {
+        CommitProductionSceneError::Recoverable(anyhow::anyhow!("presentation pending: {reason}"))
+    } else {
+        CommitProductionSceneError::Fatal(anyhow::anyhow!("presentation rejected: {reason}"))
     }
 }
 
@@ -3782,11 +3817,16 @@ fn commit_canonical_scene(
             scene.pending = None;
         }
 
-        if scene.pending.is_none()
-            && scene.last_presented_generation >= scene.generation
-            && scene.last_presentation.is_some()
-        {
-            return Ok(scene.last_presentation.clone().expect("checked presentation cache"));
+        if scene.pending.is_none() && scene.last_accepted_generation >= scene.generation {
+            if scene.last_presented_generation >= scene.generation
+                && let Some(event) = scene.last_presentation.clone()
+            {
+                return Ok(event);
+            }
+            return Ok(DisplayEvent::PresentationSkipped {
+                commit_id: 0,
+                reason: "generation already accepted without presentation obligation".into(),
+            });
         }
 
         let (generation, surfaces) = match pending_replay_commit(&scene) {
@@ -3819,19 +3859,7 @@ fn commit_canonical_scene(
     {
         Ok(event) => {
             let mut scene = CANONICAL_SCENE.lock().unwrap();
-            if scene
-                .pending
-                .as_ref()
-                .map(|pending| should_clear_pending_commit(generation, pending.generation))
-                .unwrap_or(false)
-            {
-                scene.pending = None;
-            }
-            if generation >= scene.last_presented_generation {
-                scene.last_presented_generation = generation;
-                scene.last_presentation = Some(event.clone());
-            }
-            reset_scene_retry(&mut scene);
+            record_scene_commit_outcome(&mut scene, generation, &event);
             Ok(event)
         }
         Err(err @ CommitProductionSceneError::Recoverable(_)) => {
@@ -3880,7 +3908,12 @@ fn retry_pending_canonical_scene(outputs: &[OutputMode], scene_epoch: u64) -> Re
     }
     match commit_canonical_scene(outputs, scene_epoch) {
         Ok(event) => {
-            let generation = CANONICAL_SCENE.lock().unwrap().last_presented_generation;
+            let scene = CANONICAL_SCENE.lock().unwrap();
+            let generation = if matches!(event, DisplayEvent::FramePresented { .. }) {
+                scene.last_presented_generation
+            } else {
+                scene.last_accepted_generation
+            };
             RetryPendingOutcome::Success { generation, event: Box::new(event) }
         }
         Err(CommitProductionSceneError::Recoverable(_)) => RetryPendingOutcome::Recoverable,
@@ -4173,9 +4206,9 @@ fn commit_production_scene(
     match feedback.kind {
         MessageKind::DisplayEvent(event @ DisplayEvent::FramePresented { .. }) => Ok(event),
         MessageKind::DisplayEvent(event @ DisplayEvent::PresentationSkipped { .. }) => Ok(event),
-        MessageKind::DisplayEvent(DisplayEvent::Rejected { reason }) => Err(
-            CommitProductionSceneError::Fatal(anyhow::anyhow!("presentation rejected: {reason}")),
-        ),
+        MessageKind::DisplayEvent(DisplayEvent::Rejected { reason }) => {
+            Err(classify_presentation_rejection(reason))
+        }
         other => Err(CommitProductionSceneError::Fatal(anyhow::anyhow!(
             "scene commit did not reach presentation: {other:?}"
         ))),
@@ -5379,6 +5412,7 @@ mod tests {
             .into_iter()
             .collect(),
             pending: None,
+            last_accepted_generation: 0,
             last_presented_generation: 0,
             last_presentation: None,
             retry_delay: super::SCENE_RETRY_INITIAL,
@@ -6067,6 +6101,46 @@ mod topology_fanout_tests {
                 .is_none(),
             "GetImeStatus stays readable"
         );
+    }
+
+    #[test]
+    fn presentation_skipped_advances_accepted_generation_without_presentation_cache() {
+        let mut scene = super::CanonicalSceneState::default();
+        let skipped = DisplayEvent::PresentationSkipped {
+            commit_id: 10,
+            reason: "no presentation obligation".into(),
+        };
+        super::record_scene_commit_outcome(&mut scene, 5, &skipped);
+        assert_eq!(scene.last_accepted_generation, 5);
+        assert_eq!(scene.last_presented_generation, 0);
+        assert!(scene.last_presentation.is_none());
+
+        let presented = DisplayEvent::FramePresented {
+            commit_id: 11,
+            timestamp: 100,
+            refresh_ns: 16_666_667,
+            seq: 1,
+            flags: 0,
+        };
+        super::record_scene_commit_outcome(&mut scene, 6, &presented);
+        assert_eq!(scene.last_accepted_generation, 6);
+        assert_eq!(scene.last_presented_generation, 6);
+        assert_eq!(scene.last_presentation, Some(presented));
+
+        // Later skipped generation must not overwrite last_presented_generation/last_presentation.
+        super::record_scene_commit_outcome(&mut scene, 7, &skipped);
+        assert_eq!(scene.last_accepted_generation, 7);
+        assert_eq!(scene.last_presented_generation, 6);
+        assert!(matches!(scene.last_presentation, Some(DisplayEvent::FramePresented { commit_id: 11, .. })));
+
+        assert!(matches!(
+            super::classify_presentation_rejection("presentation is still pending for commit_id 3".into()),
+            super::CommitProductionSceneError::Recoverable(_)
+        ));
+        assert!(matches!(
+            super::classify_presentation_rejection("unknown presentation commit_id 99".into()),
+            super::CommitProductionSceneError::Fatal(_)
+        ));
     }
 }
 
