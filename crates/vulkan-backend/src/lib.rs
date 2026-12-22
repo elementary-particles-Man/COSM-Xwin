@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::io::Cursor;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ash::{vk, Device, Entry, Instance};
@@ -23,6 +24,7 @@ const MAX_SURFACE_WORDS: usize = 1_048_576;
 const MAX_TOTAL_GPU_ALLOCATION_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_IMPORTED_DMABUF_IMAGES: usize = 256;
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+static NEXT_BACKEND_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 // SPIR-V for the matching shader.comp probe/assist shader. The shader increments
 // each u32 in the supplied metadata buffer. Caller-visible rendering and filtering
@@ -174,6 +176,8 @@ pub struct DmabufImportSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DmabufImageHandle {
+    pub backend_instance_id: u64,
+    pub generation: u64,
     pub id: u64,
     pub summary: DmabufImportSummary,
 }
@@ -181,6 +185,7 @@ pub struct DmabufImageHandle {
 struct ImportedDmabufRecord {
     image: vk::Image,
     memory: vk::DeviceMemory,
+    memory_size: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -268,7 +273,9 @@ struct VulkanBackendInner {
     device: Option<Device>,
     physical_device: vk::PhysicalDevice,
     compute_queue: vk::Queue,
+    backend_instance_id: u64,
     dmabuf_import_enabled: bool,
+    dmabuf_generation: u64,
     next_dmabuf_image_id: u64,
     imported_dmabuf_images: HashMap<u64, ImportedDmabufRecord>,
 
@@ -508,7 +515,9 @@ impl VulkanBackend {
                 device: None,
                 physical_device: vk::PhysicalDevice::null(),
                 compute_queue: vk::Queue::null(),
+                backend_instance_id: NEXT_BACKEND_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
                 dmabuf_import_enabled: false,
+                dmabuf_generation: 1,
                 next_dmabuf_image_id: 1,
                 imported_dmabuf_images: HashMap::new(),
                 compute_pipeline: vk::Pipeline::null(),
@@ -706,6 +715,19 @@ impl VulkanBackend {
             return Err("no compatible intersected memory type for dmabuf fd and VkImage");
         };
 
+        let next_allocation = inner
+            .metrics
+            .current_gpu_allocation_bytes
+            .checked_add(mem_reqs.size)
+            .ok_or_else(|| {
+                unsafe { device.destroy_image(image, None) };
+                "gpu allocation accounting overflow"
+            })?;
+        if next_allocation > MAX_TOTAL_GPU_ALLOCATION_BYTES {
+            unsafe { device.destroy_image(image, None) };
+            return Err("gpu allocation budget exceeded for dmabuf import");
+        }
+
         let raw_fd = request.fd.into_raw_fd();
         let mut import_fd = vk::ImportMemoryFdInfoKHR::builder()
             .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
@@ -741,9 +763,17 @@ impl VulkanBackend {
 
         let id = inner.next_dmabuf_image_id;
         inner.next_dmabuf_image_id = inner.next_dmabuf_image_id.saturating_add(1);
-        inner.imported_dmabuf_images.insert(id, ImportedDmabufRecord { image, memory });
+        inner.imported_dmabuf_images.insert(
+            id,
+            ImportedDmabufRecord { image, memory, memory_size: mem_reqs.size },
+        );
+        inner.metrics.current_gpu_allocation_bytes = next_allocation;
+        inner.metrics.peak_gpu_allocation_bytes =
+            inner.metrics.peak_gpu_allocation_bytes.max(next_allocation);
 
         Ok(DmabufImageHandle {
+            backend_instance_id: inner.backend_instance_id,
+            generation: inner.dmabuf_generation,
             id,
             summary: DmabufImportSummary {
                 width: request.width,
@@ -762,9 +792,16 @@ impl VulkanBackend {
     /// Synchronizes device work and releases a persistently imported DMA-BUF image exactly once.
     pub fn release_dmabuf_image(&self, handle: DmabufImageHandle) -> Result<(), &'static str> {
         let mut inner = self.inner.lock();
+        if handle.backend_instance_id != inner.backend_instance_id
+            || handle.generation != inner.dmabuf_generation
+        {
+            return Err("dmabuf image handle backend identity or generation mismatch");
+        }
         let Some(record) = inner.imported_dmabuf_images.remove(&handle.id) else {
             return Err("unknown or already released dmabuf image handle");
         };
+        inner.metrics.current_gpu_allocation_bytes =
+            inner.metrics.current_gpu_allocation_bytes.saturating_sub(record.memory_size);
         if let Some(device) = inner.device.as_ref() {
             unsafe {
                 let _ = device.device_wait_idle();
@@ -1716,6 +1753,8 @@ impl Drop for VulkanBackendInner {
 
             let imported = std::mem::take(&mut self.imported_dmabuf_images);
             for record in imported.into_values() {
+                self.metrics.current_gpu_allocation_bytes =
+                    self.metrics.current_gpu_allocation_bytes.saturating_sub(record.memory_size);
                 unsafe {
                     device.destroy_image(record.image, None);
                     device.free_memory(record.memory, None);
@@ -2328,6 +2367,8 @@ mod tests {
         assert_eq!(backend.imported_dmabuf_count(), 0);
 
         let fake_handle = DmabufImageHandle {
+            backend_instance_id: 999_999,
+            generation: 1,
             id: 999_999,
             summary: DmabufImportSummary {
                 width: 16,
@@ -2342,5 +2383,122 @@ mod tests {
             },
         };
         assert!(backend.release_dmabuf_image(fake_handle).is_err());
+    }
+
+    #[test]
+    fn real_gpu_exports_and_imports_real_dmabuf_fd() {
+        use std::os::unix::io::FromRawFd;
+
+        let backend = VulkanBackend::new(VulkanBackendConfig {
+            enable_vulkan: true,
+            ..test_config()
+        });
+        let info = backend.initialize();
+        if !info.dmabuf_import_enabled {
+            return;
+        }
+
+        // Export a real DMA-BUF-backed VkImage from the same GPU using modifier 0 (LINEAR).
+        let (width, height, stride, modifier) = (64u32, 64u32, 256u32, 0u64);
+        let plane_size = u64::from(stride) * u64::from(height);
+        let (export_fd, export_image, export_mem) = {
+            let inner = backend.inner.lock();
+            let instance = inner.instance.as_ref().unwrap();
+            let device = inner.device.as_ref().unwrap();
+            let plane_layout = [vk::SubresourceLayout {
+                offset: 0,
+                size: plane_size,
+                row_pitch: u64::from(stride),
+                array_pitch: 0,
+                depth_pitch: 0,
+            }];
+            let mut mod_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::builder()
+                .drm_format_modifier(modifier)
+                .plane_layouts(&plane_layout);
+            let mut ext_info = vk::ExternalMemoryImageCreateInfo::builder()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let img_info = vk::ImageCreateInfo::builder()
+                .push_next(&mut mod_info)
+                .push_next(&mut ext_info)
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(vk::Format::B8G8R8A8_UNORM)
+                .extent(vk::Extent3D { width, height, depth: 1 })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                .usage(vk::ImageUsageFlags::SAMPLED)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED);
+            let image = unsafe { device.create_image(&img_info, None) }.expect("export image");
+            let reqs = unsafe { device.get_image_memory_requirements(image) };
+            let mem_props =
+                unsafe { instance.get_physical_device_memory_properties(inner.physical_device) };
+            let mem_type = (0..mem_props.memory_type_count)
+                .find(|&i| (reqs.memory_type_bits & (1u32 << i)) != 0)
+                .expect("export mem type");
+            let mut export_alloc = vk::ExportMemoryAllocateInfo::builder()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::builder().image(image);
+            let alloc_info = vk::MemoryAllocateInfo::builder()
+                .push_next(&mut export_alloc)
+                .push_next(&mut dedicated)
+                .allocation_size(reqs.size)
+                .memory_type_index(mem_type);
+            let mem = unsafe { device.allocate_memory(&alloc_info, None) }.expect("export mem");
+            unsafe { device.bind_image_memory(image, mem, 0) }.expect("export bind");
+            let ext_mem_fd = ash::extensions::khr::ExternalMemoryFd::new(instance, device);
+            let fd_info = vk::MemoryGetFdInfoKHR::builder()
+                .memory(mem)
+                .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let raw_fd = unsafe { ext_mem_fd.get_memory_fd(&fd_info) }.expect("get dmabuf fd");
+            let owned = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(raw_fd) };
+            (owned, image, mem)
+        };
+
+        let before_bytes = backend.metrics().current_gpu_allocation_bytes;
+        let handle = backend
+            .import_dmabuf_image(DmabufImportRequest {
+                fd: export_fd,
+                width,
+                height,
+                stride,
+                offset: 0,
+                drm_fourcc: 0x3432_5258,
+                modifier,
+            })
+            .expect("real DMA-BUF FD import must succeed");
+        let after_import_bytes = backend.metrics().current_gpu_allocation_bytes;
+        assert_eq!(backend.imported_dmabuf_count(), 1);
+        assert!(after_import_bytes > before_bytes);
+        assert_ne!(handle.summary.fd_memory_type_bits & handle.summary.image_memory_type_bits, 0);
+        println!(
+            "dmabuf_real_e2e device={} id={} gen={} bytes={} dedicated={} fd_bits=0x{:x} img_bits=0x{:x}",
+            info.device_name,
+            handle.id,
+            handle.generation,
+            handle.summary.memory_size,
+            handle.summary.dedicated_allocation,
+            handle.summary.fd_memory_type_bits,
+            handle.summary.image_memory_type_bits
+        );
+
+        // Wrong generation / wrong backend identity must fail closed.
+        let mut stale = handle.clone();
+        stale.generation += 1;
+        assert!(backend.release_dmabuf_image(stale).is_err());
+        assert_eq!(backend.imported_dmabuf_count(), 1);
+
+        backend.release_dmabuf_image(handle.clone()).expect("release imported dmabuf");
+        assert!(backend.release_dmabuf_image(handle).is_err());
+        assert_eq!(backend.imported_dmabuf_count(), 0);
+        assert_eq!(backend.metrics().current_gpu_allocation_bytes, before_bytes);
+
+        let inner = backend.inner.lock();
+        let device = inner.device.as_ref().unwrap();
+        unsafe {
+            device.destroy_image(export_image, None);
+            device.free_memory(export_mem, None);
+        }
     }
 }
