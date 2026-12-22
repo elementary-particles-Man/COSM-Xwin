@@ -146,10 +146,32 @@ impl VulkanDmabufCapabilities {
     }
 }
 
+#[derive(Debug)]
+pub struct DmabufImportRequest {
+    pub fd: std::os::unix::io::OwnedFd,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub offset: u32,
+    pub drm_fourcc: u32,
+    pub modifier: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmabufImportSummary {
+    pub width: u32,
+    pub height: u32,
+    pub drm_fourcc: u32,
+    pub modifier: u64,
+    pub memory_size: u64,
+    pub memory_type_index: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct VulkanBackendCapabilities {
     pub compute_available: bool,
     pub transfer_available: bool,
+    pub dmabuf_import_enabled: bool,
     pub driver_name: String,
     pub device_name: String,
 }
@@ -159,6 +181,7 @@ impl Default for VulkanBackendCapabilities {
         Self {
             compute_available: false,
             transfer_available: false,
+            dmabuf_import_enabled: false,
             driver_name: "cpu-fallback-contract".to_string(),
             device_name: "unbound".to_string(),
         }
@@ -229,6 +252,7 @@ struct VulkanBackendInner {
     device: Option<Device>,
     physical_device: vk::PhysicalDevice,
     compute_queue: vk::Queue,
+    dmabuf_import_enabled: bool,
 
     compute_pipeline: vk::Pipeline,
     pipeline_layout: vk::PipelineLayout,
@@ -466,6 +490,7 @@ impl VulkanBackend {
                 device: None,
                 physical_device: vk::PhysicalDevice::null(),
                 compute_queue: vk::Queue::null(),
+                dmabuf_import_enabled: false,
                 compute_pipeline: vk::Pipeline::null(),
                 pipeline_layout: vk::PipelineLayout::null(),
                 descriptor_set_layout: vk::DescriptorSetLayout::null(),
@@ -548,6 +573,119 @@ impl VulkanBackend {
             }
         }
         caps
+    }
+
+    pub fn validate_and_import_dmabuf(
+        &self,
+        request: DmabufImportRequest,
+    ) -> Result<DmabufImportSummary, &'static str> {
+        use std::os::unix::io::IntoRawFd;
+
+        const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
+        const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
+        const MAX_DIM: u32 = 16_384;
+
+        if request.width == 0
+            || request.height == 0
+            || request.stride == 0
+            || request.width > MAX_DIM
+            || request.height > MAX_DIM
+        {
+            return Err("invalid dmabuf dimensions or stride");
+        }
+        let min_stride = request.width.checked_mul(4).ok_or("dmabuf row stride overflow")?;
+        if request.stride < min_stride {
+            return Err("dmabuf stride smaller than width*4");
+        }
+        let vk_format = match request.drm_fourcc {
+            DRM_FORMAT_ARGB8888 | DRM_FORMAT_XRGB8888 => vk::Format::B8G8R8A8_UNORM,
+            _ => return Err("unsupported dmabuf DRM format"),
+        };
+
+        let inner = self.inner.lock();
+        if !inner.dmabuf_import_enabled {
+            return Err("vulkan device does not have DMA-BUF extensions enabled");
+        }
+        let (Some(instance), Some(device)) = (inner.instance.as_ref(), inner.device.as_ref()) else {
+            return Err("vulkan backend not initialized");
+        };
+
+        let plane_layout = [vk::SubresourceLayout {
+            offset: u64::from(request.offset),
+            size: 0,
+            row_pitch: u64::from(request.stride),
+            array_pitch: 0,
+            depth_pitch: 0,
+        }];
+        let mut modifier_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::builder()
+            .drm_format_modifier(request.modifier)
+            .plane_layouts(&plane_layout);
+        let mut external_info = vk::ExternalMemoryImageCreateInfo::builder()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let image_info = vk::ImageCreateInfo::builder()
+            .push_next(&mut modifier_info)
+            .push_next(&mut external_info)
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk_format)
+            .extent(vk::Extent3D { width: request.width, height: request.height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .usage(vk::ImageUsageFlags::SAMPLED)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+
+        let image = unsafe { device.create_image(&image_info, None) }
+            .map_err(|_| "failed to create dmabuf VkImage")?;
+        let mem_reqs = unsafe { device.get_image_memory_requirements(image) };
+        let mem_props =
+            unsafe { instance.get_physical_device_memory_properties(inner.physical_device) };
+        let Some(memory_type_index) =
+            (0..mem_props.memory_type_count).find(|&idx| (mem_reqs.memory_type_bits & (1u32 << idx)) != 0)
+        else {
+            unsafe { device.destroy_image(image, None) };
+            return Err("no compatible Vulkan memory type for dmabuf");
+        };
+
+        let raw_fd = request.fd.into_raw_fd();
+        let mut import_fd = vk::ImportMemoryFdInfoKHR::builder()
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+            .fd(raw_fd);
+        let alloc_info = vk::MemoryAllocateInfo::builder()
+            .push_next(&mut import_fd)
+            .allocation_size(mem_reqs.size)
+            .memory_type_index(memory_type_index);
+
+        let memory = match unsafe { device.allocate_memory(&alloc_info, None) } {
+            Ok(mem) => mem,
+            Err(_) => {
+                // On failed vkAllocateMemory import, caller retains fd ownership.
+                unsafe {
+                    drop(<std::os::unix::io::OwnedFd as std::os::unix::io::FromRawFd>::from_raw_fd(
+                        raw_fd,
+                    ));
+                    device.destroy_image(image, None);
+                }
+                return Err("failed to import dmabuf fd into Vulkan memory");
+            }
+        };
+
+        let bind_result = unsafe { device.bind_image_memory(image, memory, 0) };
+        unsafe {
+            device.destroy_image(image, None);
+            device.free_memory(memory, None);
+        }
+        bind_result.map_err(|_| "failed to bind imported dmabuf memory to VkImage")?;
+
+        Ok(DmabufImportSummary {
+            width: request.width,
+            height: request.height,
+            drm_fourcc: request.drm_fourcc,
+            modifier: request.modifier,
+            memory_size: mem_reqs.size,
+            memory_type_index,
+        })
     }
 
     pub fn initialize(&self) -> VulkanBackendCapabilities {
@@ -645,7 +783,40 @@ impl VulkanBackend {
             .queue_family_index(queue_family_index)
             .queue_priorities(&priorities)
             .build()];
-        let device_create_info = vk::DeviceCreateInfo::builder().queue_create_infos(&queue_info);
+
+        // Dynamically enable DMA-BUF extensions only when the physical device advertises them.
+        // Never assume fixed hardware or fail device creation on devices without DMA-BUF support.
+        let mut has_ext_mem_fd = false;
+        let mut has_ext_dmabuf = false;
+        let mut has_ext_modifier = false;
+        let mut has_ext_fmt_list = false;
+        if let Ok(available_exts) =
+            unsafe { instance.enumerate_device_extension_properties(physical_device) }
+        {
+            for ext in available_exts {
+                let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) }.to_string_lossy();
+                match name.as_ref() {
+                    "VK_KHR_external_memory_fd" => has_ext_mem_fd = true,
+                    "VK_EXT_external_memory_dma_buf" => has_ext_dmabuf = true,
+                    "VK_EXT_image_drm_format_modifier" => has_ext_modifier = true,
+                    "VK_KHR_image_format_list" => has_ext_fmt_list = true,
+                    _ => {}
+                }
+            }
+        }
+        let dmabuf_import_enabled = has_ext_mem_fd && has_ext_dmabuf && has_ext_modifier;
+        let mut enabled_ext_names: Vec<*const std::os::raw::c_char> = Vec::new();
+        if dmabuf_import_enabled {
+            enabled_ext_names.push(ash::extensions::khr::ExternalMemoryFd::name().as_ptr());
+            enabled_ext_names.push(c"VK_EXT_external_memory_dma_buf".as_ptr());
+            enabled_ext_names.push(c"VK_EXT_image_drm_format_modifier".as_ptr());
+            if has_ext_fmt_list {
+                enabled_ext_names.push(c"VK_KHR_image_format_list".as_ptr());
+            }
+        }
+        let device_create_info = vk::DeviceCreateInfo::builder()
+            .queue_create_infos(&queue_info)
+            .enabled_extension_names(&enabled_ext_names);
         let device = unsafe { instance.create_device(physical_device, &device_create_info, None)? };
         pending.device = Some(device);
         let device = pending.device.as_ref().expect("device retained during initialization");
@@ -709,9 +880,11 @@ impl VulkanBackend {
             compute_available: true,
             transfer_available: queue_flags.contains(vk::QueueFlags::TRANSFER)
                 || queue_flags.contains(vk::QueueFlags::COMPUTE),
+            dmabuf_import_enabled,
             driver_name: "vulkan-ash-v1".to_string(),
             device_name,
         };
+        inner.dmabuf_import_enabled = dmabuf_import_enabled;
         pending.commit(inner, physical_device, compute_queue);
         Ok(capabilities)
     }
@@ -2000,5 +2173,21 @@ mod tests {
         assert!(caps.external_memory_dma_buf);
         assert!(caps.image_drm_format_modifier);
         assert!(caps.is_import_ready());
+        assert!(info.dmabuf_import_enabled);
+
+        // Invalid dimensions / unsupported format must fail closed without leaking.
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let owned = std::os::unix::io::OwnedFd::from(file);
+        assert!(backend
+            .validate_and_import_dmabuf(DmabufImportRequest {
+                fd: owned,
+                width: 0,
+                height: 16,
+                stride: 64,
+                offset: 0,
+                drm_fourcc: 0x3432_5258,
+                modifier: 0,
+            })
+            .is_err());
     }
 }
