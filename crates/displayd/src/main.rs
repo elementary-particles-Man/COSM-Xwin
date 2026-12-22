@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod dmabuf_bridge;
 #[cfg(target_os = "linux")]
 mod drm_kms;
 #[cfg(target_os = "linux")]

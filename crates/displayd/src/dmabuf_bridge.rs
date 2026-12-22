@@ -1,0 +1,281 @@
+//! Bridge between `wayland-wire`'s validated DMA-BUF representation and `vulkan-backend`.
+//!
+//! This module stays internal to `displayd`: `zwp_linux_dmabuf_v1` remains unadvertised
+//! in `wayland-wire` until real-client GPU rendering E2E is verified.
+//! Failures are returned explicitly so callers keep their SHM/CPU fallback path.
+
+use vulkan_backend::{DmabufImageHandle, DmabufImportRequest, VulkanBackend};
+use wayland_wire::linux_dmabuf::{
+    DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DmabufOwnedPlane, MAX_DMABUF_DIMENSION,
+};
+
+/// Linux `DRM_FORMAT_MOD_INVALID` (`(1 << 56) - 1`).
+pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
+/// Single-frame DMA-BUF import request received from the Wayland/scene boundary.
+#[derive(Debug)]
+pub struct DmabufFrameRequest {
+    pub width: u32,
+    pub height: u32,
+    pub drm_fourcc: u32,
+    pub modifier: u64,
+    pub planes: Vec<DmabufOwnedPlane>,
+}
+
+/// Validates a DMA-BUF frame request without touching Vulkan.
+///
+/// Fails closed on empty/multi-plane buffers, invalid dimensions/formats/modifiers,
+/// mismatched plane modifiers, zero strides, or byte-size overflows.
+pub fn validate_dmabuf_request(req: &DmabufFrameRequest) -> Result<(), &'static str> {
+    if req.planes.len() != 1 {
+        return Err("dmabuf bridge currently requires exactly one plane");
+    }
+    let plane = &req.planes[0];
+    if plane.plane_idx != 0 {
+        return Err("dmabuf single-plane import requires plane_idx == 0");
+    }
+    if req.width == 0
+        || req.height == 0
+        || req.width > MAX_DMABUF_DIMENSION
+        || req.height > MAX_DMABUF_DIMENSION
+    {
+        return Err("invalid dmabuf dimensions");
+    }
+    if req.drm_fourcc != DRM_FORMAT_XRGB8888 && req.drm_fourcc != DRM_FORMAT_ARGB8888 {
+        return Err("unsupported dmabuf DRM format");
+    }
+    if req.modifier == DRM_FORMAT_MOD_INVALID {
+        return Err("invalid dmabuf DRM format modifier");
+    }
+    if plane.modifier != req.modifier {
+        return Err("dmabuf plane modifier does not match frame modifier");
+    }
+    let min_stride = req.width.checked_mul(4).ok_or("dmabuf row stride overflow")?;
+    if plane.stride == 0 || plane.stride < min_stride {
+        return Err("dmabuf stride smaller than width*4");
+    }
+    let plane_bytes = u64::from(plane.stride)
+        .checked_mul(u64::from(req.height))
+        .ok_or("dmabuf plane byte size overflow")?;
+    u64::from(plane.offset)
+        .checked_add(plane_bytes)
+        .ok_or("dmabuf plane offset+size overflow")?;
+    let _ = req.width.checked_mul(req.height).ok_or("dmabuf pixel count overflow")?;
+    Ok(())
+}
+
+/// Returns `true` only when the active Vulkan backend reports DMA-BUF import readiness.
+#[allow(dead_code)]
+pub fn is_dmabuf_import_supported(vulkan: &VulkanBackend) -> bool {
+    vulkan.query_dmabuf_capabilities().is_import_ready()
+}
+
+/// Validates and imports a single-plane DMA-BUF frame into `vulkan`.
+///
+/// The backend retains image ownership until `release_dmabuf_image` is called.
+#[allow(dead_code)]
+pub fn import_dmabuf_plane(
+    vulkan: &VulkanBackend,
+    mut req: DmabufFrameRequest,
+) -> Result<DmabufImageHandle, &'static str> {
+    validate_dmabuf_request(&req)?;
+    let caps = vulkan.query_dmabuf_capabilities();
+    if !caps.is_import_ready() {
+        return Err("vulkan backend DMA-BUF import not ready");
+    }
+    let pair_supported = caps
+        .supported_modifiers
+        .iter()
+        .any(|&(fourcc, modifier)| fourcc == req.drm_fourcc && modifier == req.modifier);
+    if !pair_supported {
+        return Err("dmabuf format/modifier not supported by active GPU");
+    }
+    let plane = req.planes.pop().ok_or("dmabuf bridge missing plane")?;
+    vulkan.import_dmabuf_image(DmabufImportRequest {
+        fd: plane.fd,
+        width: req.width,
+        height: req.height,
+        stride: plane.stride,
+        offset: plane.offset,
+        drm_fourcc: req.drm_fourcc,
+        modifier: req.modifier,
+    })
+}
+
+struct HandleGuard<'a> {
+    vulkan: &'a VulkanBackend,
+    handle: Option<DmabufImageHandle>,
+}
+
+impl<'a> HandleGuard<'a> {
+    fn new(vulkan: &'a VulkanBackend, handle: DmabufImageHandle) -> Self {
+        Self { vulkan, handle: Some(handle) }
+    }
+
+    fn release(mut self) -> Result<(), &'static str> {
+        if let Some(handle) = self.handle.take() {
+            self.vulkan.release_dmabuf_image(handle)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for HandleGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            if let Err(err) = self.vulkan.release_dmabuf_image(handle) {
+                eprintln!("dmabuf_bridge: drop release failed: {err}");
+            }
+        }
+    }
+}
+
+/// Imports a DMA-BUF frame, copies out RGBA pixels on the GPU, and always releases
+/// the imported handle (including on error or unwind).
+///
+/// Errors are returned explicitly so callers keep their SHM/CPU fallback path.
+#[allow(dead_code)]
+pub fn import_and_readback_rgba(
+    vulkan: &VulkanBackend,
+    req: DmabufFrameRequest,
+) -> Result<Vec<u32>, &'static str> {
+    let width = req.width;
+    let height = req.height;
+    let expected_pixels = usize::try_from(
+        u64::from(width).checked_mul(u64::from(height)).ok_or("dmabuf pixel count overflow")?,
+    )
+    .map_err(|_| "dmabuf pixel count exceeds platform usize")?;
+
+    let handle = import_dmabuf_plane(vulkan, req)?;
+    let guard = HandleGuard::new(vulkan, handle.clone());
+    let readback = vulkan.readback_dmabuf_image_rgba(&handle);
+    let release = guard.release();
+
+    let pixels = readback?;
+    release?;
+    if pixels.len() != expected_pixels {
+        return Err("dmabuf readback pixel count mismatch");
+    }
+    Ok(pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::os::unix::io::OwnedFd;
+    use vulkan_backend::VulkanBackendConfig;
+
+    fn dummy_plane(plane_idx: u32, stride: u32, offset: u32, modifier: u64) -> DmabufOwnedPlane {
+        let f = File::open("/dev/null").expect("open /dev/null");
+        DmabufOwnedPlane { plane_idx, fd: OwnedFd::from(f), offset, stride, modifier }
+    }
+
+    #[test]
+    fn validate_accepts_valid_single_plane_request() {
+        let req = DmabufFrameRequest {
+            width: 64,
+            height: 64,
+            drm_fourcc: DRM_FORMAT_XRGB8888,
+            modifier: 0,
+            planes: vec![dummy_plane(0, 64 * 4, 0, 0)],
+        };
+        assert_eq!(validate_dmabuf_request(&req), Ok(()));
+    }
+
+    #[test]
+    fn validate_fails_closed_on_invalid_inputs() {
+        // Empty planes (must not panic).
+        let empty = DmabufFrameRequest {
+            width: 64,
+            height: 64,
+            drm_fourcc: DRM_FORMAT_XRGB8888,
+            modifier: 0,
+            planes: vec![],
+        };
+        assert!(validate_dmabuf_request(&empty).is_err());
+
+        // Multi-plane rejected explicitly instead of dropping plane 1.
+        let multi = DmabufFrameRequest {
+            width: 64,
+            height: 64,
+            drm_fourcc: DRM_FORMAT_XRGB8888,
+            modifier: 0,
+            planes: vec![dummy_plane(0, 256, 0, 0), dummy_plane(1, 256, 0, 0)],
+        };
+        assert!(validate_dmabuf_request(&multi).is_err());
+
+        // Wrong plane_idx.
+        let bad_idx = DmabufFrameRequest {
+            width: 64,
+            height: 64,
+            drm_fourcc: DRM_FORMAT_XRGB8888,
+            modifier: 0,
+            planes: vec![dummy_plane(1, 256, 0, 0)],
+        };
+        assert!(validate_dmabuf_request(&bad_idx).is_err());
+
+        // Invalid modifier and mismatched plane modifier.
+        let invalid_mod = DmabufFrameRequest {
+            width: 64,
+            height: 64,
+            drm_fourcc: DRM_FORMAT_XRGB8888,
+            modifier: DRM_FORMAT_MOD_INVALID,
+            planes: vec![dummy_plane(0, 256, 0, DRM_FORMAT_MOD_INVALID)],
+        };
+        assert!(validate_dmabuf_request(&invalid_mod).is_err());
+
+        let mismatch_mod = DmabufFrameRequest {
+            width: 64,
+            height: 64,
+            drm_fourcc: DRM_FORMAT_XRGB8888,
+            modifier: 0,
+            planes: vec![dummy_plane(0, 256, 0, 1)],
+        };
+        assert!(validate_dmabuf_request(&mismatch_mod).is_err());
+
+        // Undersized stride and offset+size overflow.
+        let small_stride = DmabufFrameRequest {
+            width: 64,
+            height: 64,
+            drm_fourcc: DRM_FORMAT_ARGB8888,
+            modifier: 0,
+            planes: vec![dummy_plane(0, 64 * 4 - 4, 0, 0)],
+        };
+        assert!(validate_dmabuf_request(&small_stride).is_err());
+
+        let bad_dim = DmabufFrameRequest {
+            width: MAX_DMABUF_DIMENSION + 1,
+            height: 64,
+            drm_fourcc: DRM_FORMAT_XRGB8888,
+            modifier: 0,
+            planes: vec![dummy_plane(0, (MAX_DMABUF_DIMENSION + 1) * 4, 0, 0)],
+        };
+        assert!(validate_dmabuf_request(&bad_dim).is_err());
+
+        let bad_fmt = DmabufFrameRequest {
+            width: 64,
+            height: 64,
+            drm_fourcc: 0x1234_5678,
+            modifier: 0,
+            planes: vec![dummy_plane(0, 256, 0, 0)],
+        };
+        assert!(validate_dmabuf_request(&bad_fmt).is_err());
+    }
+
+    #[test]
+    fn uninitialized_backend_reports_unsupported_and_fails_closed() {
+        let backend = VulkanBackend::new(VulkanBackendConfig::default());
+        assert!(!is_dmabuf_import_supported(&backend));
+        let req = DmabufFrameRequest {
+            width: 64,
+            height: 64,
+            drm_fourcc: DRM_FORMAT_XRGB8888,
+            modifier: 0,
+            planes: vec![dummy_plane(0, 256, 0, 0)],
+        };
+        assert!(import_and_readback_rgba(&backend, req).is_err());
+        assert_eq!(backend.imported_dmabuf_count(), 0);
+    }
+}
