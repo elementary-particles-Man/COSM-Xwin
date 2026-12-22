@@ -21,6 +21,8 @@ const MAX_TERMINAL_RESULTS: usize = MAX_PENDING_GPU_SUBMISSIONS * 2;
 const MAX_GPU_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SURFACE_WORDS: usize = 1_048_576;
 const MAX_TOTAL_GPU_ALLOCATION_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_IMPORTED_DMABUF_IMAGES: usize = 256;
+const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 // SPIR-V for the matching shader.comp probe/assist shader. The shader increments
 // each u32 in the supplied metadata buffer. Caller-visible rendering and filtering
@@ -165,6 +167,20 @@ pub struct DmabufImportSummary {
     pub modifier: u64,
     pub memory_size: u64,
     pub memory_type_index: u32,
+    pub dedicated_allocation: bool,
+    pub fd_memory_type_bits: u32,
+    pub image_memory_type_bits: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmabufImageHandle {
+    pub id: u64,
+    pub summary: DmabufImportSummary,
+}
+
+struct ImportedDmabufRecord {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +269,8 @@ struct VulkanBackendInner {
     physical_device: vk::PhysicalDevice,
     compute_queue: vk::Queue,
     dmabuf_import_enabled: bool,
+    next_dmabuf_image_id: u64,
+    imported_dmabuf_images: HashMap<u64, ImportedDmabufRecord>,
 
     compute_pipeline: vk::Pipeline,
     pipeline_layout: vk::PipelineLayout,
@@ -491,6 +509,8 @@ impl VulkanBackend {
                 physical_device: vk::PhysicalDevice::null(),
                 compute_queue: vk::Queue::null(),
                 dmabuf_import_enabled: false,
+                next_dmabuf_image_id: 1,
+                imported_dmabuf_images: HashMap::new(),
                 compute_pipeline: vk::Pipeline::null(),
                 pipeline_layout: vk::PipelineLayout::null(),
                 descriptor_set_layout: vk::DescriptorSetLayout::null(),
@@ -575,11 +595,14 @@ impl VulkanBackend {
         caps
     }
 
-    pub fn validate_and_import_dmabuf(
+    /// Imports a DMA-BUF backed `VkImage` with full `vkGetMemoryFdPropertiesKHR`
+    /// memory-type intersection and `VkMemoryDedicatedRequirements` handling.
+    /// Ownership stays in the backend until `release_dmabuf_image` or `Drop`.
+    pub fn import_dmabuf_image(
         &self,
         request: DmabufImportRequest,
-    ) -> Result<DmabufImportSummary, &'static str> {
-        use std::os::unix::io::IntoRawFd;
+    ) -> Result<DmabufImageHandle, &'static str> {
+        use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
 
         const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
         const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
@@ -593,26 +616,52 @@ impl VulkanBackend {
         {
             return Err("invalid dmabuf dimensions or stride");
         }
+        if request.modifier == DRM_FORMAT_MOD_INVALID {
+            return Err("invalid DRM format modifier");
+        }
         let min_stride = request.width.checked_mul(4).ok_or("dmabuf row stride overflow")?;
         if request.stride < min_stride {
             return Err("dmabuf stride smaller than width*4");
         }
+        let plane_size = u64::from(request.stride)
+            .checked_mul(u64::from(request.height))
+            .ok_or("dmabuf plane byte size overflow")?;
+        u64::from(request.offset)
+            .checked_add(plane_size)
+            .ok_or("dmabuf plane offset+size overflow")?;
+
         let vk_format = match request.drm_fourcc {
             DRM_FORMAT_ARGB8888 | DRM_FORMAT_XRGB8888 => vk::Format::B8G8R8A8_UNORM,
             _ => return Err("unsupported dmabuf DRM format"),
         };
 
-        let inner = self.inner.lock();
+        let mut inner = self.inner.lock();
         if !inner.dmabuf_import_enabled {
             return Err("vulkan device does not have DMA-BUF extensions enabled");
+        }
+        if inner.imported_dmabuf_images.len() >= MAX_IMPORTED_DMABUF_IMAGES {
+            return Err("imported dmabuf image limit exceeded");
         }
         let (Some(instance), Some(device)) = (inner.instance.as_ref(), inner.device.as_ref()) else {
             return Err("vulkan backend not initialized");
         };
 
+        // Intersect FD-compatible memory types before creating VkImage/VkDeviceMemory.
+        let ext_mem_fd = ash::extensions::khr::ExternalMemoryFd::new(instance, device);
+        let fd_props = unsafe {
+            ext_mem_fd.get_memory_fd_properties(
+                vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+                request.fd.as_raw_fd(),
+            )
+        }
+        .map_err(|_| "fd is not importable as DMA-BUF Vulkan memory")?;
+        if fd_props.memory_type_bits == 0 {
+            return Err("fd is not importable as DMA-BUF Vulkan memory");
+        }
+
         let plane_layout = [vk::SubresourceLayout {
             offset: u64::from(request.offset),
-            size: 0,
+            size: plane_size,
             row_pitch: u64::from(request.stride),
             array_pitch: 0,
             depth_pitch: 0,
@@ -638,54 +687,106 @@ impl VulkanBackend {
 
         let image = unsafe { device.create_image(&image_info, None) }
             .map_err(|_| "failed to create dmabuf VkImage")?;
-        let mem_reqs = unsafe { device.get_image_memory_requirements(image) };
+
+        let mut dedicated_reqs = vk::MemoryDedicatedRequirements::default();
+        let mut mem_reqs2 = vk::MemoryRequirements2::builder().push_next(&mut dedicated_reqs);
+        let reqs_info = vk::ImageMemoryRequirementsInfo2::builder().image(image);
+        unsafe { device.get_image_memory_requirements2(&reqs_info, &mut mem_reqs2) };
+        let mem_reqs = mem_reqs2.memory_requirements;
+        let use_dedicated = dedicated_reqs.requires_dedicated_allocation == vk::TRUE
+            || dedicated_reqs.prefers_dedicated_allocation == vk::TRUE;
+
+        let common_bits = mem_reqs.memory_type_bits & fd_props.memory_type_bits;
         let mem_props =
             unsafe { instance.get_physical_device_memory_properties(inner.physical_device) };
         let Some(memory_type_index) =
-            (0..mem_props.memory_type_count).find(|&idx| (mem_reqs.memory_type_bits & (1u32 << idx)) != 0)
+            (0..mem_props.memory_type_count).find(|&idx| (common_bits & (1u32 << idx)) != 0)
         else {
             unsafe { device.destroy_image(image, None) };
-            return Err("no compatible Vulkan memory type for dmabuf");
+            return Err("no compatible intersected memory type for dmabuf fd and VkImage");
         };
 
         let raw_fd = request.fd.into_raw_fd();
         let mut import_fd = vk::ImportMemoryFdInfoKHR::builder()
             .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
             .fd(raw_fd);
-        let alloc_info = vk::MemoryAllocateInfo::builder()
+        let mut dedicated_alloc = vk::MemoryDedicatedAllocateInfo::builder().image(image);
+        let mut alloc_info = vk::MemoryAllocateInfo::builder()
             .push_next(&mut import_fd)
             .allocation_size(mem_reqs.size)
             .memory_type_index(memory_type_index);
+        if use_dedicated {
+            alloc_info = alloc_info.push_next(&mut dedicated_alloc);
+        }
 
         let memory = match unsafe { device.allocate_memory(&alloc_info, None) } {
             Ok(mem) => mem,
             Err(_) => {
                 // On failed vkAllocateMemory import, caller retains fd ownership.
                 unsafe {
-                    drop(<std::os::unix::io::OwnedFd as std::os::unix::io::FromRawFd>::from_raw_fd(
-                        raw_fd,
-                    ));
+                    drop(std::os::unix::io::OwnedFd::from_raw_fd(raw_fd));
                     device.destroy_image(image, None);
                 }
                 return Err("failed to import dmabuf fd into Vulkan memory");
             }
         };
 
-        let bind_result = unsafe { device.bind_image_memory(image, memory, 0) };
-        unsafe {
-            device.destroy_image(image, None);
-            device.free_memory(memory, None);
+        if unsafe { device.bind_image_memory(image, memory, 0) }.is_err() {
+            unsafe {
+                device.destroy_image(image, None);
+                device.free_memory(memory, None);
+            }
+            return Err("failed to bind imported dmabuf memory to VkImage");
         }
-        bind_result.map_err(|_| "failed to bind imported dmabuf memory to VkImage")?;
 
-        Ok(DmabufImportSummary {
-            width: request.width,
-            height: request.height,
-            drm_fourcc: request.drm_fourcc,
-            modifier: request.modifier,
-            memory_size: mem_reqs.size,
-            memory_type_index,
+        let id = inner.next_dmabuf_image_id;
+        inner.next_dmabuf_image_id = inner.next_dmabuf_image_id.saturating_add(1);
+        inner.imported_dmabuf_images.insert(id, ImportedDmabufRecord { image, memory });
+
+        Ok(DmabufImageHandle {
+            id,
+            summary: DmabufImportSummary {
+                width: request.width,
+                height: request.height,
+                drm_fourcc: request.drm_fourcc,
+                modifier: request.modifier,
+                memory_size: mem_reqs.size,
+                memory_type_index,
+                dedicated_allocation: use_dedicated,
+                fd_memory_type_bits: fd_props.memory_type_bits,
+                image_memory_type_bits: mem_reqs.memory_type_bits,
+            },
         })
+    }
+
+    /// Synchronizes device work and releases a persistently imported DMA-BUF image exactly once.
+    pub fn release_dmabuf_image(&self, handle: DmabufImageHandle) -> Result<(), &'static str> {
+        let mut inner = self.inner.lock();
+        let Some(record) = inner.imported_dmabuf_images.remove(&handle.id) else {
+            return Err("unknown or already released dmabuf image handle");
+        };
+        if let Some(device) = inner.device.as_ref() {
+            unsafe {
+                let _ = device.device_wait_idle();
+                device.destroy_image(record.image, None);
+                device.free_memory(record.memory, None);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn imported_dmabuf_count(&self) -> usize {
+        self.inner.lock().imported_dmabuf_images.len()
+    }
+
+    pub fn validate_and_import_dmabuf(
+        &self,
+        request: DmabufImportRequest,
+    ) -> Result<DmabufImportSummary, &'static str> {
+        let handle = self.import_dmabuf_image(request)?;
+        let summary = handle.summary.clone();
+        self.release_dmabuf_image(handle)?;
+        Ok(summary)
     }
 
     pub fn initialize(&self) -> VulkanBackendCapabilities {
@@ -1613,6 +1714,14 @@ impl Drop for VulkanBackendInner {
                 let _ = device.device_wait_idle();
             }
 
+            let imported = std::mem::take(&mut self.imported_dmabuf_images);
+            for record in imported.into_values() {
+                unsafe {
+                    device.destroy_image(record.image, None);
+                    device.free_memory(record.memory, None);
+                }
+            }
+
             let submissions = std::mem::take(&mut self.submissions);
             let quarantined = std::mem::take(&mut self.quarantined);
             for submission in submissions.into_values().chain(quarantined.into_values()) {
@@ -2175,7 +2284,7 @@ mod tests {
         assert!(caps.is_import_ready());
         assert!(info.dmabuf_import_enabled);
 
-        // Invalid dimensions / unsupported format must fail closed without leaking.
+        // Invalid dimensions / invalid modifier / non-dmabuf fd must fail closed without leaking.
         let file = std::fs::File::open("/dev/null").unwrap();
         let owned = std::os::unix::io::OwnedFd::from(file);
         assert!(backend
@@ -2189,5 +2298,49 @@ mod tests {
                 modifier: 0,
             })
             .is_err());
+
+        let file2 = std::fs::File::open("/dev/null").unwrap();
+        assert!(backend
+            .import_dmabuf_image(DmabufImportRequest {
+                fd: std::os::unix::io::OwnedFd::from(file2),
+                width: 16,
+                height: 16,
+                stride: 64,
+                offset: 0,
+                drm_fourcc: 0x3432_5258,
+                modifier: DRM_FORMAT_MOD_INVALID,
+            })
+            .is_err());
+
+        let file3 = std::fs::File::open("/dev/null").unwrap();
+        let non_dmabuf_err = backend
+            .import_dmabuf_image(DmabufImportRequest {
+                fd: std::os::unix::io::OwnedFd::from(file3),
+                width: 16,
+                height: 16,
+                stride: 64,
+                offset: 0,
+                drm_fourcc: 0x3432_5258,
+                modifier: 0,
+            })
+            .expect_err("non-dmabuf /dev/null must be rejected by vkGetMemoryFdPropertiesKHR");
+        assert!(non_dmabuf_err.contains("DMA-BUF"));
+        assert_eq!(backend.imported_dmabuf_count(), 0);
+
+        let fake_handle = DmabufImageHandle {
+            id: 999_999,
+            summary: DmabufImportSummary {
+                width: 16,
+                height: 16,
+                drm_fourcc: 0x3432_5258,
+                modifier: 0,
+                memory_size: 1024,
+                memory_type_index: 0,
+                dedicated_allocation: false,
+                fd_memory_type_bits: 1,
+                image_memory_type_bits: 1,
+            },
+        };
+        assert!(backend.release_dmabuf_image(fake_handle).is_err());
     }
 }
