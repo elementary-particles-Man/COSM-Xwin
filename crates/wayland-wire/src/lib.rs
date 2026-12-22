@@ -29,6 +29,7 @@ pub mod subsurface;
 pub mod surface;
 pub mod text_input;
 pub mod viewport;
+pub mod xdg_activation;
 pub mod xdg_decoration;
 pub mod xdg_output;
 pub mod xdg_shell;

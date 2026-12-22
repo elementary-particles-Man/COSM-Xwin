@@ -2,6 +2,7 @@ use crate::{
     data_device::DataDeviceManager,
     fractional_scale::FractionalScaleManager,
     idle_inhibit::IdleInhibitState,
+    xdg_activation::XdgActivationState,
     image_copy_capture::ImageCopyCaptureManager,
     ime_backend::{FakeImeBackend, ImeBackend},
     input::SeatManager,
@@ -71,6 +72,7 @@ pub struct HeadlessWireCore {
     pub image_copy_capture: ImageCopyCaptureManager,
     pub layer_shell: LayerShellState,
     pub idle_inhibit: IdleInhibitState,
+    pub xdg_activation: XdgActivationState,
     pub relative_pointer: RelativePointerState,
     pub pointer_constraints: PointerConstraintsState,
     globals: Vec<WireGlobal>,
@@ -110,6 +112,7 @@ impl Default for HeadlessWireCore {
             image_copy_capture: ImageCopyCaptureManager::new(),
             layer_shell: LayerShellState::new(),
             idle_inhibit: IdleInhibitState::new(),
+            xdg_activation: XdgActivationState::new(),
             relative_pointer: RelativePointerState::new(),
             pointer_constraints: PointerConstraintsState::new(),
             globals: Vec::new(),
@@ -194,6 +197,11 @@ impl Default for HeadlessWireCore {
         core.globals.push(WireGlobal {
             name: 20,
             interface: "zwp_pointer_constraints_v1".into(),
+            version: 1,
+        });
+        core.globals.push(WireGlobal {
+            name: 21,
+            interface: "xdg_activation_v1".into(),
             version: 1,
         });
 
@@ -652,6 +660,16 @@ impl HeadlessWireCore {
             ("zwp_locked_pointer_v1", 2) => self.handle_locked_pointer_destroy(message)?,
             ("zwp_confined_pointer_v1", 0) => self.handle_confined_pointer_set_region(message)?,
             ("zwp_confined_pointer_v1", 1) => self.handle_confined_pointer_destroy(message)?,
+            ("xdg_activation_v1", 0) => self.handle_xdg_activation_destroy(message)?,
+            ("xdg_activation_v1", 1) => self.handle_xdg_activation_get_token(message)?,
+            ("xdg_activation_v1", 2) => self.handle_xdg_activation_activate(message)?,
+            ("xdg_activation_token_v1", 0) => self.handle_xdg_activation_token_set_serial(message)?,
+            ("xdg_activation_token_v1", 1) => self.handle_xdg_activation_token_set_app_id(message)?,
+            ("xdg_activation_token_v1", 2) => {
+                self.handle_xdg_activation_token_set_surface(message)?
+            }
+            ("xdg_activation_token_v1", 3) => self.handle_xdg_activation_token_commit(message)?,
+            ("xdg_activation_token_v1", 4) => self.handle_xdg_activation_token_destroy(message)?,
             _ => {
                 return Err(WireError::ProtocolError(format!(
                     "unhandled opcode {} for {}",
@@ -1316,6 +1334,7 @@ impl HeadlessWireCore {
         for inhibitor_id in self.idle_inhibit.surface_destroyed(surface_id) {
             self.registry.destroy_object(inhibitor_id)?;
         }
+        self.xdg_activation.surface_destroyed(surface_id);
         for event in self.pointer_constraints.surface_destroyed(surface_id) {
             self.events_out.push(event);
         }
@@ -3483,6 +3502,92 @@ impl HeadlessWireCore {
 
     fn handle_idle_inhibitor_destroy(&mut self, message: WaylandMessage) -> Result<()> {
         self.idle_inhibit.destroy_inhibitor(message.header.object_id)?;
+        self.registry.destroy_object(message.header.object_id)
+    }
+
+    fn decode_wire_string(payload: &[u8]) -> Result<String> {
+        if payload.len() < 4 {
+            return Err(WireError::Incomplete);
+        }
+        let len = LittleEndian::read_u32(&payload[0..4]) as usize;
+        if len == 0 || payload.len() < 4 + len {
+            return Err(WireError::Incomplete);
+        }
+        let raw = &payload[4..4 + len - 1];
+        std::str::from_utf8(raw)
+            .map(str::to_owned)
+            .map_err(|_| WireError::ProtocolError("invalid UTF-8 string argument".into()))
+    }
+
+    fn handle_xdg_activation_destroy(&mut self, message: WaylandMessage) -> Result<()> {
+        self.registry.destroy_object(message.header.object_id)
+    }
+
+    fn handle_xdg_activation_get_token(&mut self, message: WaylandMessage) -> Result<()> {
+        if message.payload.len() < 4 {
+            return Err(WireError::Incomplete);
+        }
+        let new_id = WaylandObjectId(LittleEndian::read_u32(&message.payload[0..4]));
+        self.registry.register_client_object(new_id, "xdg_activation_token_v1", 1)?;
+        self.xdg_activation.create_token(new_id);
+        Ok(())
+    }
+
+    fn handle_xdg_activation_activate(&mut self, message: WaylandMessage) -> Result<()> {
+        if message.payload.len() < 4 {
+            return Err(WireError::Incomplete);
+        }
+        let str_len = LittleEndian::read_u32(&message.payload[0..4]) as usize;
+        let padded = (str_len + 3) & !3;
+        if message.payload.len() < 4 + padded + 4 {
+            return Err(WireError::Incomplete);
+        }
+        let token = Self::decode_wire_string(&message.payload)?;
+        let surface_id =
+            WaylandObjectId(LittleEndian::read_u32(&message.payload[4 + padded..4 + padded + 4]));
+        self.registry.get_object(surface_id)?;
+        let _ = self.xdg_activation.activate(&token, surface_id);
+        Ok(())
+    }
+
+    fn handle_xdg_activation_token_set_serial(&mut self, message: WaylandMessage) -> Result<()> {
+        if message.payload.len() < 8 {
+            return Err(WireError::Incomplete);
+        }
+        let serial = LittleEndian::read_u32(&message.payload[0..4]);
+        let seat_id = WaylandObjectId(LittleEndian::read_u32(&message.payload[4..8]));
+        self.registry.get_object(seat_id)?;
+        self.xdg_activation.set_serial(message.header.object_id, serial)
+    }
+
+    fn handle_xdg_activation_token_set_app_id(&mut self, message: WaylandMessage) -> Result<()> {
+        let app_id = Self::decode_wire_string(&message.payload)?;
+        self.xdg_activation.set_app_id(message.header.object_id, app_id)
+    }
+
+    fn handle_xdg_activation_token_set_surface(&mut self, message: WaylandMessage) -> Result<()> {
+        if message.payload.len() < 4 {
+            return Err(WireError::Incomplete);
+        }
+        let surface_id = WaylandObjectId(LittleEndian::read_u32(&message.payload[0..4]));
+        self.registry.get_object(surface_id)?;
+        self.xdg_activation.set_surface(message.header.object_id, surface_id)
+    }
+
+    fn handle_xdg_activation_token_commit(&mut self, message: WaylandMessage) -> Result<()> {
+        let token = self.xdg_activation.commit(message.header.object_id)?;
+        let mut payload = Vec::new();
+        crate::args::encode_string(&token, &mut payload);
+        self.events_out.push(WaylandMessage::new(
+            message.header.object_id,
+            WaylandOpcode(0), // xdg_activation_token_v1.done
+            payload,
+        ));
+        Ok(())
+    }
+
+    fn handle_xdg_activation_token_destroy(&mut self, message: WaylandMessage) -> Result<()> {
+        self.xdg_activation.destroy_token(message.header.object_id)?;
         self.registry.destroy_object(message.header.object_id)
     }
 
