@@ -24,6 +24,7 @@ const MAX_SURFACE_WORDS: usize = 1_048_576;
 const MAX_TOTAL_GPU_ALLOCATION_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_IMPORTED_DMABUF_IMAGES: usize = 256;
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+const DMABUF_FENCE_TIMEOUT_NS: u64 = 2_000_000_000;
 static NEXT_BACKEND_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 // SPIR-V for the matching shader.comp probe/assist shader. The shader increments
@@ -192,6 +193,14 @@ struct ImportedDmabufRecord {
     in_flight_fence: vk::Fence,
 }
 
+struct QuarantinedDmabufReadback {
+    fence: vk::Fence,
+    command_buffer: vk::CommandBuffer,
+    staging_buffer: vk::Buffer,
+    staging_memory: vk::DeviceMemory,
+    staging_size: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct VulkanBackendCapabilities {
     pub compute_available: bool,
@@ -282,6 +291,8 @@ struct VulkanBackendInner {
     dmabuf_generation: u64,
     next_dmabuf_image_id: u64,
     imported_dmabuf_images: HashMap<u64, ImportedDmabufRecord>,
+    quarantined_dmabuf_images: Vec<ImportedDmabufRecord>,
+    quarantined_dmabuf_readbacks: Vec<QuarantinedDmabufReadback>,
 
     compute_pipeline: vk::Pipeline,
     pipeline_layout: vk::PipelineLayout,
@@ -524,6 +535,8 @@ impl VulkanBackend {
                 dmabuf_generation: 1,
                 next_dmabuf_image_id: 1,
                 imported_dmabuf_images: HashMap::new(),
+                quarantined_dmabuf_images: Vec::new(),
+                quarantined_dmabuf_readbacks: Vec::new(),
                 compute_pipeline: vk::Pipeline::null(),
                 pipeline_layout: vk::PipelineLayout::null(),
                 descriptor_set_layout: vk::DescriptorSetLayout::null(),
@@ -833,7 +846,11 @@ impl VulkanBackend {
             record.in_flight_fence,
         );
         if existing_fence != vk::Fence::null() {
-            let _ = unsafe { device.wait_for_fences(&[existing_fence], true, u64::MAX) };
+            let waited =
+                unsafe { device.wait_for_fences(&[existing_fence], true, DMABUF_FENCE_TIMEOUT_NS) };
+            if waited.is_err() {
+                return Err("previous dmabuf image fence timed out; preserving resources");
+            }
             unsafe { device.destroy_fence(existing_fence, None) };
             if let Some(rec) = inner.imported_dmabuf_images.get_mut(&handle.id) {
                 rec.in_flight_fence = vk::Fence::null();
@@ -870,6 +887,18 @@ impl VulkanBackend {
         let alloc_info = vk::MemoryAllocateInfo::builder()
             .allocation_size(mem_reqs.size)
             .memory_type_index(mem_type_idx);
+        let next_staging_alloc = inner
+            .metrics
+            .current_gpu_allocation_bytes
+            .checked_add(mem_reqs.size)
+            .ok_or_else(|| {
+                unsafe { device.destroy_buffer(staging_buf, None) };
+                "gpu allocation accounting overflow for dmabuf readback"
+            })?;
+        if next_staging_alloc > MAX_TOTAL_GPU_ALLOCATION_BYTES {
+            unsafe { device.destroy_buffer(staging_buf, None) };
+            return Err("gpu allocation budget exceeded for dmabuf readback staging");
+        }
         let staging_mem = match unsafe { device.allocate_memory(&alloc_info, None) } {
             Ok(mem) => mem,
             Err(_) => {
@@ -877,7 +906,12 @@ impl VulkanBackend {
                 return Err("failed to allocate dmabuf readback memory");
             }
         };
+        inner.metrics.current_gpu_allocation_bytes = next_staging_alloc;
+        inner.metrics.peak_gpu_allocation_bytes =
+            inner.metrics.peak_gpu_allocation_bytes.max(next_staging_alloc);
         if unsafe { device.bind_buffer_memory(staging_buf, staging_mem, 0) }.is_err() {
+            inner.metrics.current_gpu_allocation_bytes =
+                inner.metrics.current_gpu_allocation_bytes.saturating_sub(mem_reqs.size);
             unsafe {
                 device.destroy_buffer(staging_buf, None);
                 device.free_memory(staging_mem, None);
@@ -892,6 +926,8 @@ impl VulkanBackend {
         let cmd_buf = match unsafe { device.allocate_command_buffers(&cmd_alloc) } {
             Ok(bufs) => bufs[0],
             Err(_) => {
+                inner.metrics.current_gpu_allocation_bytes =
+                    inner.metrics.current_gpu_allocation_bytes.saturating_sub(mem_reqs.size);
                 unsafe {
                     device.destroy_buffer(staging_buf, None);
                     device.free_memory(staging_mem, None);
@@ -902,6 +938,8 @@ impl VulkanBackend {
         let fence = match unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) } {
             Ok(f) => f,
             Err(_) => {
+                inner.metrics.current_gpu_allocation_bytes =
+                    inner.metrics.current_gpu_allocation_bytes.saturating_sub(mem_reqs.size);
                 unsafe {
                     device.free_command_buffers(command_pool, &[cmd_buf]);
                     device.destroy_buffer(staging_buf, None);
@@ -913,6 +951,7 @@ impl VulkanBackend {
 
         let begin_info = vk::CommandBufferBeginInfo::builder()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        let mut submitted = false;
         let record_res = (|| -> Result<(), vk::Result> {
             unsafe {
                 device.begin_command_buffer(cmd_buf, &begin_info)?;
@@ -963,10 +1002,25 @@ impl VulkanBackend {
                 let cmd_bufs = [cmd_buf];
                 let submit = vk::SubmitInfo::builder().command_buffers(&cmd_bufs);
                 device.queue_submit(compute_queue, &[submit.build()], fence)?;
-                device.wait_for_fences(&[fence], true, 2_000_000_000)?;
+                submitted = true;
+                device.wait_for_fences(&[fence], true, DMABUF_FENCE_TIMEOUT_NS)?;
             }
             Ok(())
         })();
+
+        // If submission succeeded but waiting failed/timed out, quarantine all in-flight resources.
+        if submitted && record_res.is_err() {
+            inner.metrics.timed_out_submissions =
+                inner.metrics.timed_out_submissions.saturating_add(1);
+            inner.quarantined_dmabuf_readbacks.push(QuarantinedDmabufReadback {
+                fence,
+                command_buffer: cmd_buf,
+                staging_buffer: staging_buf,
+                staging_memory: staging_mem,
+                staging_size: mem_reqs.size,
+            });
+            return Err("dmabuf readback fence timed out; resources quarantined");
+        }
 
         let pixels = if record_res.is_ok() {
             let mut out = vec![0u32; (byte_len / 4) as usize];
@@ -991,6 +1045,8 @@ impl VulkanBackend {
             None
         };
 
+        inner.metrics.current_gpu_allocation_bytes =
+            inner.metrics.current_gpu_allocation_bytes.saturating_sub(mem_reqs.size);
         unsafe {
             device.destroy_fence(fence, None);
             device.free_command_buffers(command_pool, &[cmd_buf]);
@@ -1019,17 +1075,28 @@ impl VulkanBackend {
         let Some(record) = inner.imported_dmabuf_images.remove(&handle.id) else {
             return Err("unknown or already released dmabuf image handle");
         };
-        inner.metrics.current_gpu_allocation_bytes =
-            inner.metrics.current_gpu_allocation_bytes.saturating_sub(record.memory_size);
-        if let Some(device) = inner.device.as_ref() {
-            unsafe {
-                if record.in_flight_fence != vk::Fence::null() {
-                    let _ = device.wait_for_fences(&[record.in_flight_fence], true, 2_000_000_000);
-                    device.destroy_fence(record.in_flight_fence, None);
+        if let Some(device) = inner.device.clone() {
+            if record.in_flight_fence != vk::Fence::null() {
+                let waited = unsafe {
+                    device.wait_for_fences(&[record.in_flight_fence], true, DMABUF_FENCE_TIMEOUT_NS)
+                };
+                if waited.is_err() {
+                    inner.metrics.timed_out_submissions =
+                        inner.metrics.timed_out_submissions.saturating_add(1);
+                    inner.quarantined_dmabuf_images.push(record);
+                    return Err("dmabuf image fence timed out on release; image quarantined");
                 }
+                unsafe { device.destroy_fence(record.in_flight_fence, None) };
+            }
+            inner.metrics.current_gpu_allocation_bytes =
+                inner.metrics.current_gpu_allocation_bytes.saturating_sub(record.memory_size);
+            unsafe {
                 device.destroy_image(record.image, None);
                 device.free_memory(record.memory, None);
             }
+        } else {
+            inner.metrics.current_gpu_allocation_bytes =
+                inner.metrics.current_gpu_allocation_bytes.saturating_sub(record.memory_size);
         }
         Ok(())
     }
@@ -1974,7 +2041,8 @@ impl Drop for VulkanBackendInner {
             }
 
             let imported = std::mem::take(&mut self.imported_dmabuf_images);
-            for record in imported.into_values() {
+            let quarantined_imgs = std::mem::take(&mut self.quarantined_dmabuf_images);
+            for record in imported.into_values().chain(quarantined_imgs) {
                 self.metrics.current_gpu_allocation_bytes =
                     self.metrics.current_gpu_allocation_bytes.saturating_sub(record.memory_size);
                 unsafe {
@@ -1983,6 +2051,19 @@ impl Drop for VulkanBackendInner {
                     }
                     device.destroy_image(record.image, None);
                     device.free_memory(record.memory, None);
+                }
+            }
+            let quarantined_readbacks = std::mem::take(&mut self.quarantined_dmabuf_readbacks);
+            for rb in quarantined_readbacks {
+                self.metrics.current_gpu_allocation_bytes =
+                    self.metrics.current_gpu_allocation_bytes.saturating_sub(rb.staging_size);
+                unsafe {
+                    device.destroy_fence(rb.fence, None);
+                    if self.command_pool != vk::CommandPool::null() {
+                        device.free_command_buffers(self.command_pool, &[rb.command_buffer]);
+                    }
+                    device.destroy_buffer(rb.staging_buffer, None);
+                    device.free_memory(rb.staging_memory, None);
                 }
             }
 
@@ -2659,9 +2740,16 @@ mod tests {
             let reqs = unsafe { device.get_image_memory_requirements(image) };
             let mem_props =
                 unsafe { instance.get_physical_device_memory_properties(inner.physical_device) };
+            let required_flags =
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
             let mem_type = (0..mem_props.memory_type_count)
-                .find(|&i| (reqs.memory_type_bits & (1u32 << i)) != 0)
-                .expect("export mem type");
+                .find(|&i| {
+                    (reqs.memory_type_bits & (1u32 << i)) != 0
+                        && mem_props.memory_types[i as usize]
+                            .property_flags
+                            .contains(required_flags)
+                })
+                .expect("export host-visible mem type");
             let mut export_alloc = vk::ExportMemoryAllocateInfo::builder()
                 .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
             let mut dedicated = vk::MemoryDedicatedAllocateInfo::builder().image(image);
@@ -2672,6 +2760,22 @@ mod tests {
                 .memory_type_index(mem_type);
             let mem = unsafe { device.allocate_memory(&alloc_info, None) }.expect("export mem");
             unsafe { device.bind_image_memory(image, mem, 0) }.expect("export bind");
+            // Populate deterministic known pixel pattern into exported linear DMA-BUF.
+            let expected: Vec<u32> = (0..(width * height))
+                .map(|i| 0xff00_0000u32 | ((i.wrapping_mul(0x0101_0001)) & 0x00ff_ffff))
+                .collect();
+            let ptr = unsafe {
+                device.map_memory(mem, 0, plane_size, vk::MemoryMapFlags::empty())
+            }
+            .expect("map export mem");
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    expected.as_ptr() as *const u8,
+                    ptr as *mut u8,
+                    plane_size as usize,
+                );
+                device.unmap_memory(mem);
+            }
             let fd_info = vk::MemoryGetFdInfoKHR::builder()
                 .memory(mem)
                 .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
@@ -2712,15 +2816,20 @@ mod tests {
         );
 
         // Real GPU copy from imported DMA-BUF VkImage -> staging buffer -> CPU readback.
+        let expected: Vec<u32> = (0..(width * height))
+            .map(|i| 0xff00_0000u32 | ((i.wrapping_mul(0x0101_0001)) & 0x00ff_ffff))
+            .collect();
         let pixels = backend
             .readback_dmabuf_image_rgba(&handle)
             .expect("real GPU DMA-BUF readback must succeed");
         assert_eq!(pixels.len(), (width * height) as usize);
+        assert_eq!(pixels, expected, "all imported DMA-BUF pixels must match producer pattern");
         println!(
-            "dmabuf_real_readback device={} pixels={} first_pixel=0x{:08x}",
+            "dmabuf_real_readback device={} pixels={} first_pixel=0x{:08x} last_pixel=0x{:08x} exact_match=true",
             info.device_name,
             pixels.len(),
-            pixels[0]
+            pixels[0],
+            pixels[pixels.len() - 1]
         );
 
         // Wrong generation / wrong backend identity must fail closed.
