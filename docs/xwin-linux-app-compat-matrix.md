@@ -41,7 +41,7 @@
 
 | 優先度 | Protocol | 主な対象アプリ / Toolkit | 状態 |
 | :--- | :--- | :--- | :--- |
-| P0 | `zwp_linux_dmabuf_v1` (v4/v5) | Chrome / Firefox / Electron / SDL / Vulkan / OpenGL / 動画再生 | **未実装** |
+| P0 | `zwp_linux_dmabuf_v1` (v4/v5) | Chrome / Firefox / Electron / SDL / Vulkan / OpenGL / 動画再生 | **検証・状態機械のみ実装済み（未広告）**（`linux_dmabuf.rs`: FD/plane/stride/modifier/overflow/上限検証完備。`advertise_only_supported_capabilities` に従い、GPU import 経路接続まで global 非広告） |
 | P1 | `wp_single_pixel_buffer_manager_v1` | GTK4 / wlroots 系 UI | **未実装** |
 | P1 | `zwp_pointer_gestures_v1` | タッチパッド swipe / pinch / hold（ブラウザ・PDF） | **未実装** |
 | P1 | `zwp_keyboard_shortcuts_inhibit_manager_v1` | VM / RDP / フルスクリーンアプリ / ゲーム | **未実装** |

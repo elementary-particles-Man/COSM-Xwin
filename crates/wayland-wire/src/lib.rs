@@ -14,6 +14,7 @@ pub mod ime_backend;
 pub mod input;
 pub mod input_method;
 pub mod layer_shell;
+pub mod linux_dmabuf;
 pub mod output;
 pub mod output_management;
 pub mod pixel_ops;
