@@ -65,7 +65,7 @@
 | :--- | :--- | :--- | :--- |
 | Host Nested Backend | `displayd` (`nested_wayland`) | Smoke PASS (`a15d6b2`) | `/run/user/1000/wayland-0` 上でダブルバッファ FD 転送確認済み。連続フレーム・両バッファ `busy` 待機再開 E2E は未実施 |
 | 描画 API | CPU SHM (`wl_shm`) | Unit / Mock PASS | ARGB8888 / XRGB8888、alpha source-over、damage clipping |
-| 描画 API | Vulkan (`AMD Radeon RX 7600 XT`) | Real DMA-BUF FD Import/Release PASS | 必須拡張 4 種 `true`、modifier **22 ペア** 実取得済み。さらに実機 GPU で `VkExportMemoryAllocateInfo(DMA_BUF_EXT)` -> `vkGetMemoryFdPropertiesKHR` (`fd_bits=0x81`) ∩ `VkImage` (`img_bits=0x7ad`) -> `dedicated=true` import -> メモリ予算計上 -> 異世代/二重解放拒否 -> release (`bytes=16384`) **E2E PASS**。実描画サンプリング/合成接続・`zwp_linux_dmabuf_v1` global 広告は次工程 |
+| 描画 API | Vulkan (`AMD Radeon RX 7600 XT`) | Real DMA-BUF GPU Readback E2E PASS | 必須拡張 4 種 `true`、modifier **22 ペア** 実取得済み。実機 GPU で `VkExportMemoryAllocateInfo(DMA_BUF_EXT)` -> `vkGetMemoryFdPropertiesKHR` (`fd_bits=0x81`) ∩ `VkImage` (`img_bits=0x7ad`) -> `dedicated=true` import -> **`UNDEFINED -> TRANSFER_SRC_OPTIMAL` + `vkCmdCopyImageToBuffer` + `VkFence` 完了 -> CPU readback (`4096` 画素)** -> image-scoped release (`bytes=16384`) **E2E PASS**。`displayd` 合成/表示接続・実クライアント GPU 描画後の `zwp_linux_dmabuf_v1` global 広告は次工程 |
 | 描画 API | EGL / OpenGL / DRM-KMS Page Flip | 未検証 | `drm_kms.rs` の単体検証のみ |
 | GUI Toolkit | GTK3 / GTK4 / Qt5 / Qt6 / Electron / Chrome / Firefox / SDL / GLFW / Wine | 未検証 | 個別 PASS を全互換 PASS としない |
 
