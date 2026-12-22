@@ -662,6 +662,7 @@ impl VulkanBackend {
         };
 
         let mut inner = self.inner.lock();
+        Self::reap_quarantined_dmabuf_locked(&mut inner);
         if !inner.dmabuf_import_enabled {
             return Err("vulkan device does not have DMA-BUF extensions enabled");
         }
@@ -821,6 +822,7 @@ impl VulkanBackend {
         handle: &DmabufImageHandle,
     ) -> Result<Vec<u32>, &'static str> {
         let mut inner = self.inner.lock();
+        Self::reap_quarantined_dmabuf_locked(&mut inner);
         if handle.backend_instance_id != inner.backend_instance_id
             || handle.generation != inner.dmabuf_generation
         {
@@ -1067,6 +1069,7 @@ impl VulkanBackend {
     /// Synchronizes image-scoped fence work and releases a persistently imported DMA-BUF image once.
     pub fn release_dmabuf_image(&self, handle: DmabufImageHandle) -> Result<(), &'static str> {
         let mut inner = self.inner.lock();
+        Self::reap_quarantined_dmabuf_locked(&mut inner);
         if handle.backend_instance_id != inner.backend_instance_id
             || handle.generation != inner.dmabuf_generation
         {
@@ -1103,6 +1106,91 @@ impl VulkanBackend {
 
     pub fn imported_dmabuf_count(&self) -> usize {
         self.inner.lock().imported_dmabuf_images.len()
+    }
+
+    /// Returns `(quarantined_images, quarantined_readbacks)`.
+    pub fn quarantined_dmabuf_count(&self) -> (usize, usize) {
+        let inner = self.inner.lock();
+        (inner.quarantined_dmabuf_images.len(), inner.quarantined_dmabuf_readbacks.len())
+    }
+
+    /// Non-blockingly polls quarantined DMA-BUF images and readbacks, reclaiming
+    /// only those whose fences have signaled (`Ok(true)`) or are null.
+    /// Any fence error (including `DEVICE_LOST`) keeps the resource quarantined.
+    pub fn reap_quarantined_dmabuf(&self) -> usize {
+        let mut inner = self.inner.lock();
+        Self::reap_quarantined_dmabuf_locked(&mut inner)
+    }
+
+    fn reap_quarantined_dmabuf_locked(inner: &mut VulkanBackendInner) -> usize {
+        if inner.quarantined_dmabuf_images.is_empty()
+            && inner.quarantined_dmabuf_readbacks.is_empty()
+        {
+            return 0;
+        }
+        let Some(device) = inner.device.clone() else {
+            return 0;
+        };
+        let command_pool = inner.command_pool;
+        let mut reclaimed = 0usize;
+
+        let images = std::mem::take(&mut inner.quarantined_dmabuf_images);
+        let mut remaining_images = Vec::with_capacity(images.len());
+        for record in images {
+            let signaled = record.in_flight_fence == vk::Fence::null()
+                || matches!(unsafe { device.get_fence_status(record.in_flight_fence) }, Ok(true));
+            if signaled {
+                inner.metrics.current_gpu_allocation_bytes =
+                    inner.metrics.current_gpu_allocation_bytes.saturating_sub(record.memory_size);
+                unsafe {
+                    if record.in_flight_fence != vk::Fence::null() {
+                        device.destroy_fence(record.in_flight_fence, None);
+                    }
+                    if record.image != vk::Image::null() {
+                        device.destroy_image(record.image, None);
+                    }
+                    if record.memory != vk::DeviceMemory::null() {
+                        device.free_memory(record.memory, None);
+                    }
+                }
+                reclaimed = reclaimed.saturating_add(1);
+            } else {
+                remaining_images.push(record);
+            }
+        }
+        inner.quarantined_dmabuf_images = remaining_images;
+
+        let readbacks = std::mem::take(&mut inner.quarantined_dmabuf_readbacks);
+        let mut remaining_readbacks = Vec::with_capacity(readbacks.len());
+        for rb in readbacks {
+            let signaled = rb.fence == vk::Fence::null()
+                || matches!(unsafe { device.get_fence_status(rb.fence) }, Ok(true));
+            if signaled {
+                inner.metrics.current_gpu_allocation_bytes =
+                    inner.metrics.current_gpu_allocation_bytes.saturating_sub(rb.staging_size);
+                unsafe {
+                    if rb.fence != vk::Fence::null() {
+                        device.destroy_fence(rb.fence, None);
+                    }
+                    if command_pool != vk::CommandPool::null()
+                        && rb.command_buffer != vk::CommandBuffer::null()
+                    {
+                        device.free_command_buffers(command_pool, &[rb.command_buffer]);
+                    }
+                    if rb.staging_buffer != vk::Buffer::null() {
+                        device.destroy_buffer(rb.staging_buffer, None);
+                    }
+                    if rb.staging_memory != vk::DeviceMemory::null() {
+                        device.free_memory(rb.staging_memory, None);
+                    }
+                }
+                reclaimed = reclaimed.saturating_add(1);
+            } else {
+                remaining_readbacks.push(rb);
+            }
+        }
+        inner.quarantined_dmabuf_readbacks = remaining_readbacks;
+        reclaimed
     }
 
     pub fn validate_and_import_dmabuf(
@@ -2058,12 +2146,20 @@ impl Drop for VulkanBackendInner {
                 self.metrics.current_gpu_allocation_bytes =
                     self.metrics.current_gpu_allocation_bytes.saturating_sub(rb.staging_size);
                 unsafe {
-                    device.destroy_fence(rb.fence, None);
-                    if self.command_pool != vk::CommandPool::null() {
+                    if rb.fence != vk::Fence::null() {
+                        device.destroy_fence(rb.fence, None);
+                    }
+                    if self.command_pool != vk::CommandPool::null()
+                        && rb.command_buffer != vk::CommandBuffer::null()
+                    {
                         device.free_command_buffers(self.command_pool, &[rb.command_buffer]);
                     }
-                    device.destroy_buffer(rb.staging_buffer, None);
-                    device.free_memory(rb.staging_memory, None);
+                    if rb.staging_buffer != vk::Buffer::null() {
+                        device.destroy_buffer(rb.staging_buffer, None);
+                    }
+                    if rb.staging_memory != vk::DeviceMemory::null() {
+                        device.free_memory(rb.staging_memory, None);
+                    }
                 }
             }
 
@@ -2841,7 +2937,46 @@ mod tests {
         backend.release_dmabuf_image(handle.clone()).expect("release imported dmabuf");
         assert!(backend.release_dmabuf_image(handle).is_err());
         assert_eq!(backend.imported_dmabuf_count(), 0);
+        assert_eq!(backend.quarantined_dmabuf_count(), (0, 0));
+        assert_eq!(backend.reap_quarantined_dmabuf(), 0);
         assert_eq!(backend.metrics().current_gpu_allocation_bytes, before_bytes);
+
+        // Verify reap_quarantined_dmabuf keeps unsignaled resources and reclaims signaled ones.
+        {
+            let mut inner = backend.inner.lock();
+            let device = inner.device.as_ref().unwrap();
+            let unsignaled_fence = unsafe {
+                device.create_fence(&vk::FenceCreateInfo::default(), None).expect("unsignaled fence")
+            };
+            let signaled_fence = unsafe {
+                device
+                    .create_fence(
+                        &vk::FenceCreateInfo::builder().flags(vk::FenceCreateFlags::SIGNALED),
+                        None,
+                    )
+                    .expect("signaled fence")
+            };
+            inner.metrics.current_gpu_allocation_bytes =
+                inner.metrics.current_gpu_allocation_bytes.saturating_add(1024 + 2048);
+            inner.quarantined_dmabuf_readbacks.push(QuarantinedDmabufReadback {
+                fence: unsignaled_fence,
+                command_buffer: vk::CommandBuffer::null(),
+                staging_buffer: vk::Buffer::null(),
+                staging_memory: vk::DeviceMemory::null(),
+                staging_size: 1024,
+            });
+            inner.quarantined_dmabuf_readbacks.push(QuarantinedDmabufReadback {
+                fence: signaled_fence,
+                command_buffer: vk::CommandBuffer::null(),
+                staging_buffer: vk::Buffer::null(),
+                staging_memory: vk::DeviceMemory::null(),
+                staging_size: 2048,
+            });
+        }
+        assert_eq!(backend.quarantined_dmabuf_count(), (0, 2));
+        assert_eq!(backend.reap_quarantined_dmabuf(), 1);
+        assert_eq!(backend.quarantined_dmabuf_count(), (0, 1));
+        assert_eq!(backend.metrics().current_gpu_allocation_bytes, before_bytes + 1024);
 
         let inner = backend.inner.lock();
         let device = inner.device.as_ref().unwrap();
