@@ -1,5 +1,8 @@
 use crate::{Result, WaylandObjectId, WireError};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    os::unix::io::{AsRawFd, OwnedFd},
+};
 
 /// Official `zwp_linux_buffer_params_v1` plane index upper bound.
 pub const MAX_DMABUF_PLANES: usize = 4;
@@ -27,6 +30,28 @@ pub struct DmabufPlane {
     pub offset: u32,
     pub stride: u32,
     pub modifier: u64,
+}
+
+/// Owned-FD plane representation used on real import paths so descriptors always close on drop.
+#[derive(Debug)]
+pub struct DmabufOwnedPlane {
+    pub plane_idx: u32,
+    pub fd: OwnedFd,
+    pub offset: u32,
+    pub stride: u32,
+    pub modifier: u64,
+}
+
+impl DmabufOwnedPlane {
+    pub fn metadata(&self) -> DmabufPlane {
+        DmabufPlane {
+            plane_idx: self.plane_idx,
+            fd: self.fd.as_raw_fd(),
+            offset: self.offset,
+            stride: self.stride,
+            modifier: self.modifier,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]

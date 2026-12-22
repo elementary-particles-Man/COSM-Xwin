@@ -124,6 +124,28 @@ impl Default for VulkanBackendConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VulkanDmabufCapabilities {
+    pub external_memory_fd: bool,
+    pub external_memory_dma_buf: bool,
+    pub image_drm_format_modifier: bool,
+    pub image_format_list: bool,
+    /// `(drm_fourcc, drm_modifier)` pairs reported directly by the physical device.
+    pub supported_modifiers: Vec<(u32, u64)>,
+}
+
+impl VulkanDmabufCapabilities {
+    pub fn has_required_extensions(&self) -> bool {
+        self.external_memory_fd
+            && self.external_memory_dma_buf
+            && self.image_drm_format_modifier
+    }
+
+    pub fn is_import_ready(&self) -> bool {
+        self.has_required_extensions() && !self.supported_modifiers.is_empty()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VulkanBackendCapabilities {
     pub compute_available: bool,
@@ -460,6 +482,74 @@ impl VulkanBackend {
         }
     }
 
+    pub fn query_dmabuf_capabilities(&self) -> VulkanDmabufCapabilities {
+        const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
+        const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
+
+        let inner = self.inner.lock();
+        let (Some(instance), physical_device) = (inner.instance.as_ref(), inner.physical_device)
+        else {
+            return VulkanDmabufCapabilities::default();
+        };
+        if physical_device == vk::PhysicalDevice::null() {
+            return VulkanDmabufCapabilities::default();
+        }
+        let Ok(extensions) =
+            (unsafe { instance.enumerate_device_extension_properties(physical_device) })
+        else {
+            return VulkanDmabufCapabilities::default();
+        };
+
+        let mut caps = VulkanDmabufCapabilities::default();
+        for ext in extensions {
+            let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) }.to_string_lossy();
+            match name.as_ref() {
+                "VK_KHR_external_memory_fd" => caps.external_memory_fd = true,
+                "VK_EXT_external_memory_dma_buf" => caps.external_memory_dma_buf = true,
+                "VK_EXT_image_drm_format_modifier" => caps.image_drm_format_modifier = true,
+                "VK_KHR_image_format_list" => caps.image_format_list = true,
+                _ => {}
+            }
+        }
+        if !caps.has_required_extensions() {
+            return caps;
+        }
+
+        let mut modifier_list = vk::DrmFormatModifierPropertiesListEXT::default();
+        let mut format_props = vk::FormatProperties2::builder().push_next(&mut modifier_list);
+        unsafe {
+            instance.get_physical_device_format_properties2(
+                physical_device,
+                vk::Format::B8G8R8A8_UNORM,
+                &mut format_props,
+            );
+        }
+        let count = modifier_list.drm_format_modifier_count as usize;
+        if count > 0 {
+            let mut modifiers = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
+            let mut modifier_list = vk::DrmFormatModifierPropertiesListEXT::builder()
+                .drm_format_modifier_properties(&mut modifiers);
+            let mut format_props = vk::FormatProperties2::builder().push_next(&mut modifier_list);
+            unsafe {
+                instance.get_physical_device_format_properties2(
+                    physical_device,
+                    vk::Format::B8G8R8A8_UNORM,
+                    &mut format_props,
+                );
+            }
+            for entry in &modifiers {
+                if entry
+                    .drm_format_modifier_tiling_features
+                    .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+                {
+                    caps.supported_modifiers.push((DRM_FORMAT_ARGB8888, entry.drm_format_modifier));
+                    caps.supported_modifiers.push((DRM_FORMAT_XRGB8888, entry.drm_format_modifier));
+                }
+            }
+        }
+        caps
+    }
+
     pub fn initialize(&self) -> VulkanBackendCapabilities {
         let mut inner = self.inner.lock();
         match inner.state {
@@ -515,7 +605,7 @@ impl VulkanBackend {
         let app_info = vk::ApplicationInfo::builder()
             .application_name(&app_name)
             .engine_name(&engine_name)
-            .api_version(vk::API_VERSION_1_0);
+            .api_version(vk::API_VERSION_1_1);
         let create_info = vk::InstanceCreateInfo::builder().application_info(&app_info);
 
         let instance = unsafe {
@@ -1875,5 +1965,40 @@ mod tests {
         let metrics = backend.metrics();
         assert_eq!(metrics.pending_gpu_submissions, 0);
         assert_eq!(metrics.quarantined_gpu_submissions, 0);
+    }
+
+    #[test]
+    fn dmabuf_capabilities_are_empty_when_uninitialized() {
+        let backend = VulkanBackend::new(test_config());
+        let caps = backend.query_dmabuf_capabilities();
+        assert!(!caps.has_required_extensions());
+        assert!(!caps.is_import_ready());
+        assert!(caps.supported_modifiers.is_empty());
+    }
+
+    #[test]
+    fn real_gpu_dmabuf_capability_probe() {
+        let backend = VulkanBackend::new(VulkanBackendConfig {
+            enable_vulkan: true,
+            ..test_config()
+        });
+        let info = backend.initialize();
+        if !info.compute_available {
+            return;
+        }
+        let caps = backend.query_dmabuf_capabilities();
+        println!(
+            "dmabuf_probe device={} ext_mem_fd={} ext_dmabuf={} ext_modifier={} ext_fmt_list={} modifier_pairs={}",
+            info.device_name,
+            caps.external_memory_fd,
+            caps.external_memory_dma_buf,
+            caps.image_drm_format_modifier,
+            caps.image_format_list,
+            caps.supported_modifiers.len()
+        );
+        assert!(caps.external_memory_fd);
+        assert!(caps.external_memory_dma_buf);
+        assert!(caps.image_drm_format_modifier);
+        assert!(caps.is_import_ready());
     }
 }
