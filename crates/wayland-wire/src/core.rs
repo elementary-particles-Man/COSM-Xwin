@@ -1,7 +1,9 @@
 use crate::{
     data_device::DataDeviceManager,
     fractional_scale::FractionalScaleManager,
+    cursor_shape::CursorShapeState,
     idle_inhibit::IdleInhibitState,
+    primary_selection::PrimarySelectionState,
     xdg_activation::XdgActivationState,
     image_copy_capture::ImageCopyCaptureManager,
     ime_backend::{FakeImeBackend, ImeBackend},
@@ -71,7 +73,9 @@ pub struct HeadlessWireCore {
     pub screencopy: ScreencopyManager,
     pub image_copy_capture: ImageCopyCaptureManager,
     pub layer_shell: LayerShellState,
+    pub cursor_shape: CursorShapeState,
     pub idle_inhibit: IdleInhibitState,
+    pub primary_selection: PrimarySelectionState,
     pub xdg_activation: XdgActivationState,
     pub relative_pointer: RelativePointerState,
     pub pointer_constraints: PointerConstraintsState,
@@ -111,7 +115,9 @@ impl Default for HeadlessWireCore {
             screencopy: ScreencopyManager::new(),
             image_copy_capture: ImageCopyCaptureManager::new(),
             layer_shell: LayerShellState::new(),
+            cursor_shape: CursorShapeState::new(),
             idle_inhibit: IdleInhibitState::new(),
+            primary_selection: PrimarySelectionState::new(),
             xdg_activation: XdgActivationState::new(),
             relative_pointer: RelativePointerState::new(),
             pointer_constraints: PointerConstraintsState::new(),
@@ -202,6 +208,16 @@ impl Default for HeadlessWireCore {
         core.globals.push(WireGlobal {
             name: 21,
             interface: "xdg_activation_v1".into(),
+            version: 1,
+        });
+        core.globals.push(WireGlobal {
+            name: 22,
+            interface: "wp_cursor_shape_manager_v1".into(),
+            version: 1,
+        });
+        core.globals.push(WireGlobal {
+            name: 23,
+            interface: "zwp_primary_selection_device_manager_v1".into(),
             version: 1,
         });
 
@@ -670,6 +686,45 @@ impl HeadlessWireCore {
             }
             ("xdg_activation_token_v1", 3) => self.handle_xdg_activation_token_commit(message)?,
             ("xdg_activation_token_v1", 4) => self.handle_xdg_activation_token_destroy(message)?,
+            ("wp_cursor_shape_manager_v1", 0) => {
+                self.handle_cursor_shape_manager_destroy(message)?
+            }
+            ("wp_cursor_shape_manager_v1", 1) => {
+                self.handle_cursor_shape_get_pointer(message)?
+            }
+            ("wp_cursor_shape_manager_v1", 2) => {
+                return Err(WireError::ProtocolError(
+                    "wp_cursor_shape_manager_v1.get_tablet_tool_v2 requires zwp_tablet_manager_v2"
+                        .into(),
+                ));
+            }
+            ("wp_cursor_shape_device_v1", 0) => {
+                self.handle_cursor_shape_device_destroy(message)?
+            }
+            ("wp_cursor_shape_device_v1", 1) => {
+                self.handle_cursor_shape_device_set_shape(message)?
+            }
+            ("zwp_primary_selection_device_manager_v1", 0) => {
+                self.handle_primary_selection_create_source(message)?
+            }
+            ("zwp_primary_selection_device_manager_v1", 1) => {
+                self.handle_primary_selection_get_device(message)?
+            }
+            ("zwp_primary_selection_device_manager_v1", 2) => {
+                self.handle_primary_selection_manager_destroy(message)?
+            }
+            ("zwp_primary_selection_source_v1", 0) => {
+                self.handle_primary_selection_source_offer(message)?
+            }
+            ("zwp_primary_selection_source_v1", 1) => {
+                self.handle_primary_selection_source_destroy(message)?
+            }
+            ("zwp_primary_selection_device_v1", 0) => {
+                self.handle_primary_selection_device_set_selection(message)?
+            }
+            ("zwp_primary_selection_device_v1", 1) => {
+                self.handle_primary_selection_device_destroy(message)?
+            }
             _ => {
                 return Err(WireError::ProtocolError(format!(
                     "unhandled opcode {} for {}",
@@ -3533,6 +3588,21 @@ impl HeadlessWireCore {
         Ok(())
     }
 
+    fn require_object_interface(
+        &self,
+        id: WaylandObjectId,
+        expected: &str,
+    ) -> Result<()> {
+        let obj = self.registry.get_object(id)?;
+        if obj.interface != expected {
+            return Err(WireError::ProtocolError(format!(
+                "object {} has interface {}, expected {}",
+                id.0, obj.interface, expected
+            )));
+        }
+        Ok(())
+    }
+
     fn handle_xdg_activation_activate(&mut self, message: WaylandMessage) -> Result<()> {
         if message.payload.len() < 4 {
             return Err(WireError::Incomplete);
@@ -3545,7 +3615,7 @@ impl HeadlessWireCore {
         let token = Self::decode_wire_string(&message.payload)?;
         let surface_id =
             WaylandObjectId(LittleEndian::read_u32(&message.payload[4 + padded..4 + padded + 4]));
-        self.registry.get_object(surface_id)?;
+        self.require_object_interface(surface_id, "wl_surface")?;
         let _ = self.xdg_activation.activate(&token, surface_id);
         Ok(())
     }
@@ -3556,8 +3626,8 @@ impl HeadlessWireCore {
         }
         let serial = LittleEndian::read_u32(&message.payload[0..4]);
         let seat_id = WaylandObjectId(LittleEndian::read_u32(&message.payload[4..8]));
-        self.registry.get_object(seat_id)?;
-        self.xdg_activation.set_serial(message.header.object_id, serial)
+        self.require_object_interface(seat_id, "wl_seat")?;
+        self.xdg_activation.set_serial(message.header.object_id, serial, seat_id)
     }
 
     fn handle_xdg_activation_token_set_app_id(&mut self, message: WaylandMessage) -> Result<()> {
@@ -3570,7 +3640,7 @@ impl HeadlessWireCore {
             return Err(WireError::Incomplete);
         }
         let surface_id = WaylandObjectId(LittleEndian::read_u32(&message.payload[0..4]));
-        self.registry.get_object(surface_id)?;
+        self.require_object_interface(surface_id, "wl_surface")?;
         self.xdg_activation.set_surface(message.header.object_id, surface_id)
     }
 
@@ -3588,6 +3658,93 @@ impl HeadlessWireCore {
 
     fn handle_xdg_activation_token_destroy(&mut self, message: WaylandMessage) -> Result<()> {
         self.xdg_activation.destroy_token(message.header.object_id)?;
+        self.registry.destroy_object(message.header.object_id)
+    }
+
+    fn handle_cursor_shape_manager_destroy(&mut self, message: WaylandMessage) -> Result<()> {
+        self.registry.destroy_object(message.header.object_id)
+    }
+
+    fn handle_cursor_shape_get_pointer(&mut self, message: WaylandMessage) -> Result<()> {
+        if message.payload.len() < 8 {
+            return Err(WireError::Incomplete);
+        }
+        let new_id = WaylandObjectId(LittleEndian::read_u32(&message.payload[0..4]));
+        let pointer_id = WaylandObjectId(LittleEndian::read_u32(&message.payload[4..8]));
+        self.require_object_interface(pointer_id, "wl_pointer")?;
+        self.registry.register_client_object(new_id, "wp_cursor_shape_device_v1", 1)?;
+        self.cursor_shape.create_pointer_device(new_id, pointer_id);
+        Ok(())
+    }
+
+    fn handle_cursor_shape_device_destroy(&mut self, message: WaylandMessage) -> Result<()> {
+        self.cursor_shape.destroy_device(message.header.object_id)?;
+        self.registry.destroy_object(message.header.object_id)
+    }
+
+    fn handle_cursor_shape_device_set_shape(&mut self, message: WaylandMessage) -> Result<()> {
+        if message.payload.len() < 8 {
+            return Err(WireError::Incomplete);
+        }
+        let serial = LittleEndian::read_u32(&message.payload[0..4]);
+        let shape = LittleEndian::read_u32(&message.payload[4..8]);
+        self.cursor_shape.set_shape(message.header.object_id, serial, shape)
+    }
+
+    fn handle_primary_selection_create_source(&mut self, message: WaylandMessage) -> Result<()> {
+        if message.payload.len() < 4 {
+            return Err(WireError::Incomplete);
+        }
+        let new_id = WaylandObjectId(LittleEndian::read_u32(&message.payload[0..4]));
+        self.registry.register_client_object(new_id, "zwp_primary_selection_source_v1", 1)?;
+        self.primary_selection.create_source(new_id);
+        Ok(())
+    }
+
+    fn handle_primary_selection_get_device(&mut self, message: WaylandMessage) -> Result<()> {
+        if message.payload.len() < 8 {
+            return Err(WireError::Incomplete);
+        }
+        let new_id = WaylandObjectId(LittleEndian::read_u32(&message.payload[0..4]));
+        let seat_id = WaylandObjectId(LittleEndian::read_u32(&message.payload[4..8]));
+        self.require_object_interface(seat_id, "wl_seat")?;
+        self.registry.register_client_object(new_id, "zwp_primary_selection_device_v1", 1)?;
+        self.primary_selection.create_device(new_id, seat_id);
+        Ok(())
+    }
+
+    fn handle_primary_selection_manager_destroy(&mut self, message: WaylandMessage) -> Result<()> {
+        self.registry.destroy_object(message.header.object_id)
+    }
+
+    fn handle_primary_selection_source_offer(&mut self, message: WaylandMessage) -> Result<()> {
+        let mime_type = Self::decode_wire_string(&message.payload)?;
+        self.primary_selection.offer(message.header.object_id, mime_type)
+    }
+
+    fn handle_primary_selection_source_destroy(&mut self, message: WaylandMessage) -> Result<()> {
+        self.primary_selection.destroy_source(message.header.object_id)?;
+        self.registry.destroy_object(message.header.object_id)
+    }
+
+    fn handle_primary_selection_device_set_selection(
+        &mut self,
+        message: WaylandMessage,
+    ) -> Result<()> {
+        if message.payload.len() < 8 {
+            return Err(WireError::Incomplete);
+        }
+        let source_raw = LittleEndian::read_u32(&message.payload[0..4]);
+        let serial = LittleEndian::read_u32(&message.payload[4..8]);
+        let source_id = if source_raw == 0 { None } else { Some(WaylandObjectId(source_raw)) };
+        if let Some(src) = source_id {
+            self.require_object_interface(src, "zwp_primary_selection_source_v1")?;
+        }
+        self.primary_selection.set_selection(message.header.object_id, source_id, serial)
+    }
+
+    fn handle_primary_selection_device_destroy(&mut self, message: WaylandMessage) -> Result<()> {
+        self.primary_selection.destroy_device(message.header.object_id)?;
         self.registry.destroy_object(message.header.object_id)
     }
 

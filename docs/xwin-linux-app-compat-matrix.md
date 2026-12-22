@@ -3,11 +3,13 @@
 > 最上位要求 (`P0`): **Linux 上で動作する全アプリケーションが COSM-Xwin 単体上でも動作すること**（`SCOPE_REDUCTION_ALLOWED: false`）。
 > 個別アプリ専用の場当たり的修正は禁止し、プロトコル・GUI Toolkit・描画 API・デスクトップ連携の共通基盤で解消する。
 
-更新日: `2026-12-22` / 基準コミット: `a15d6b2` (`feat/p39-first-real-desktop-20261128`)
+更新日: `2026-12-22` / 基準コミット: `61b1768` (`feat/p39-first-real-desktop-20261128`)
 
 ## 1. Wayland Global / Protocol 照合（`crates/wayland-wire/src/core.rs`）
 
-### 1.1 実装・広告済み（21 globals）
+> 表中の「Wire 状態」は isolated unit/wire 検証、「実機動作」は実 host Wayland / 実クライアントでの E2E を示す。広告済み（Wire）と実機動作済みを混同しない。
+
+### 1.1 実装・広告済み（23 globals）
 
 | Global | Version | 状態 | 備考 |
 | :--- | :--- | :--- | :--- |
@@ -31,15 +33,15 @@
 | `zwp_idle_inhibit_manager_v1` | 1 | Wired | 動画再生等のスリープ抑止 |
 | `zwp_relative_pointer_manager_v1` | 1 | Wired | 相対ポインタ（3D/ゲーム） |
 | `zwp_pointer_constraints_v1` | 1 | Wired | lock / confine |
-| `xdg_activation_v1` | 1 | Wired（今回追加） | GTK4 / Qt6 / Chrome / Electron / 端末共通の前面化トークン（単一消費・上限 256） |
+| `xdg_activation_v1` | 1 | Wire 実装・強化済み（実機 E2E 未実施） | OS CSPRNG 128-bit token、TTL 30s、単一消費、上限 256 (`issued_tokens` / `activation_requests`)、`wl_seat` / `wl_surface` 型検証、`take_activation_requests()` 消費 API |
+| `wp_cursor_shape_manager_v1` | 1 | Wire 実装済み（実機 E2E 未実施） | `wl_pointer` 型検証、shape enum `1..=35` 検証。`get_tablet_tool_v2` は `zwp_tablet_manager_v2` 未実装のため fail-closed 拒否 |
+| `zwp_primary_selection_device_manager_v1` | 1 | Wire 実装済み（実機 E2E 未実施） | source/device/offer、`wl_seat`/`source` 型検証、MIME 上限 64、source 破棄時クリア |
 
 ### 1.2 未対応・要実装リスト（優先度順）
 
 | 優先度 | Protocol | 主な対象アプリ / Toolkit | 状態 |
 | :--- | :--- | :--- | :--- |
 | P0 | `zwp_linux_dmabuf_v1` (v4/v5) | Chrome / Firefox / Electron / SDL / Vulkan / OpenGL / 動画再生 | **未実装** |
-| P0 | `zwp_primary_selection_device_manager_v1` | X11/Linux 標準の中クリック貼付（全端末・エディタ・ブラウザ） | **未広告**（`core.rs` globals に未登録） |
-| P0 | `wp_cursor_shape_manager_v1` | GTK4 / Qt6 / Chrome / 端末の標準カーソル | **未実装** |
 | P1 | `wp_single_pixel_buffer_manager_v1` | GTK4 / wlroots 系 UI | **未実装** |
 | P1 | `zwp_pointer_gestures_v1` | タッチパッド swipe / pinch / hold（ブラウザ・PDF） | **未実装** |
 | P1 | `zwp_keyboard_shortcuts_inhibit_manager_v1` | VM / RDP / フルスクリーンアプリ / ゲーム | **未実装** |
