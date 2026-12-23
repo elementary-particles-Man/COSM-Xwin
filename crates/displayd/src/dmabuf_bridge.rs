@@ -4,7 +4,9 @@
 //! in `wayland-wire` until real-client GPU rendering E2E is verified.
 //! Failures are returned explicitly so callers keep their SHM/CPU fallback path.
 
+use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::io::RawFd;
 use vulkan_backend::{DmabufImageHandle, DmabufImportRequest, VulkanBackend};
 use wayland_wire::linux_dmabuf::{
     DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DmabufOwnedPlane, MAX_DMABUF_DIMENSION,
@@ -119,6 +121,115 @@ pub fn validate_plane_fd_extent(plane: &DmabufOwnedPlane, height: u32) -> Result
         return Err("dmabuf fd smaller than required plane extent");
     }
     Ok(())
+}
+
+/// Linux `DMA_BUF_IOCTL_SYNC` constants matching `<linux/dma-buf.h>`.
+#[allow(dead_code)]
+pub const DMA_BUF_SYNC_READ: u64 = 1 << 0;
+#[allow(dead_code)]
+pub const DMA_BUF_SYNC_WRITE: u64 = 1 << 1;
+#[allow(dead_code)]
+pub const DMA_BUF_SYNC_START: u64 = 0 << 2;
+#[allow(dead_code)]
+pub const DMA_BUF_SYNC_END: u64 = 1 << 2;
+#[allow(dead_code)]
+pub const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
+
+#[repr(C)]
+pub struct DmaBufSync {
+    flags: u64,
+}
+
+#[allow(dead_code)]
+fn dma_buf_ioctl_sync(fd: RawFd, flags: u64) -> Result<(), io::Error> {
+    loop {
+        let arg = DmaBufSync { flags };
+        let rc = unsafe {
+            libc::ioctl(fd, DMA_BUF_IOCTL_SYNC, &arg as *const DmaBufSync as *mut libc::c_void)
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+/// RAII guard for external producer synchronization via `DMA_BUF_IOCTL_SYNC`.
+#[allow(dead_code)]
+pub struct DmabufReadSyncGuard {
+    fd: RawFd,
+    active: bool,
+}
+
+#[allow(dead_code)]
+impl DmabufReadSyncGuard {
+    pub fn begin(fd: RawFd) -> Result<Self, &'static str> {
+        match dma_buf_ioctl_sync(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ) {
+            Ok(()) => Ok(Self { fd, active: true }),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTTY) | Some(libc::EINVAL)) => {
+                Err("dmabuf fd does not support DMA_BUF_IOCTL_SYNC")
+            }
+            Err(_) => Err("DMA_BUF_IOCTL_SYNC begin failed"),
+        }
+    }
+
+    pub fn end(mut self) -> Result<(), &'static str> {
+        if self.active {
+            self.active = false;
+            dma_buf_ioctl_sync(self.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ)
+                .map_err(|_| "DMA_BUF_IOCTL_SYNC end failed")?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DmabufReadSyncGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = dma_buf_ioctl_sync(self.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+        }
+    }
+}
+
+/// Validates and converts an imported DMA-BUF frame's pixels into a `FramePublication`.
+///
+/// Keeps callers explicit about fallback: any geometry/stride/pixel-count mismatch returns `Err`.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn build_frame_publication_from_dmabuf(
+    vulkan: &VulkanBackend,
+    req: DmabufFrameRequest,
+    frame_id: u64,
+    commit_id: u64,
+    output_id: String,
+    output_generation: u64,
+    scene_epoch: u64,
+    scene_generation: u64,
+    geometry: waybroker_common::OutputGeometry,
+    damage: Vec<super::RendererRect>,
+) -> Result<super::FramePublication, &'static str> {
+    if req.width != geometry.width || req.height != geometry.height {
+        return Err("dmabuf dimensions do not match output geometry");
+    }
+    let format = req.drm_fourcc;
+    let stride = req.width.checked_mul(4).ok_or("dmabuf publication stride overflow")?;
+    let pixels = import_and_readback_rgba(vulkan, req)?;
+    Ok(super::FramePublication {
+        frame_id,
+        commit_id,
+        output_id,
+        output_generation,
+        scene_epoch,
+        scene_generation,
+        geometry,
+        format,
+        stride,
+        pixels: std::sync::Arc::<[u32]>::from(pixels),
+        damage,
+    })
 }
 
 /// Returns `true` only when the active Vulkan backend reports DMA-BUF import readiness.
@@ -421,6 +532,55 @@ mod tests {
         assert_eq!(
             validate_plane_fd_extent(&plane, 2),
             Err("dmabuf fd smaller than required plane extent")
+        );
+    }
+
+    #[test]
+    fn dma_buf_sync_guard_rejects_regular_file_fd() {
+        let file = tempfile::tempfile().unwrap();
+        assert!(DmabufReadSyncGuard::begin(file.as_raw_fd()).is_err());
+    }
+
+    #[test]
+    fn dma_buf_sync_ioctl_constant_matches_linux_abi() {
+        assert_eq!(std::mem::size_of::<DmaBufSync>(), 8);
+        assert_eq!(DMA_BUF_IOCTL_SYNC, 0x4008_6200);
+    }
+
+    #[test]
+    fn build_frame_publication_rejects_geometry_mismatch() {
+        let backend = VulkanBackend::new(VulkanBackendConfig::default());
+        let req = DmabufFrameRequest {
+            width: 64,
+            height: 64,
+            drm_fourcc: DRM_FORMAT_XRGB8888,
+            modifier: 0,
+            planes: vec![dummy_plane(0, 256, 0, 0)],
+        };
+        let geom = waybroker_common::OutputGeometry {
+            output_id: "eDP-1".to_string(),
+            width: 128,
+            height: 64,
+            stride: 128 * 4,
+            format: DRM_FORMAT_XRGB8888,
+            origin_x: 0,
+            origin_y: 0,
+            output_generation: 1,
+        };
+        assert_eq!(
+            build_frame_publication_from_dmabuf(
+                &backend,
+                req,
+                1,
+                1,
+                "eDP-1".to_string(),
+                1,
+                1,
+                1,
+                geom,
+                vec![],
+            ),
+            Err("dmabuf dimensions do not match output geometry")
         );
     }
 }
