@@ -4,6 +4,7 @@
 //! in `wayland-wire` until real-client GPU rendering E2E is verified.
 //! Failures are returned explicitly so callers keep their SHM/CPU fallback path.
 
+use std::os::fd::AsRawFd;
 use vulkan_backend::{DmabufImageHandle, DmabufImportRequest, VulkanBackend};
 use wayland_wire::linux_dmabuf::{
     DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DmabufOwnedPlane, MAX_DMABUF_DIMENSION,
@@ -64,6 +65,62 @@ pub fn validate_dmabuf_request(req: &DmabufFrameRequest) -> Result<(), &'static 
     Ok(())
 }
 
+/// Forces alpha to `0xFF` only for `DRM_FORMAT_XRGB8888`, where the X channel is undefined.
+/// `DRM_FORMAT_ARGB8888` alpha values are preserved untouched.
+#[allow(dead_code)]
+pub fn normalize_dmabuf_pixel_alpha(drm_fourcc: u32, pixels: &mut [u32]) {
+    if drm_fourcc == DRM_FORMAT_XRGB8888 {
+        for px in pixels {
+            *px |= 0xff00_0000;
+        }
+    }
+}
+
+/// Validates that the backing FD is at least `offset + stride * height` bytes.
+///
+/// Rejects character devices (e.g. `/dev/null`), `fstat`/`lseek` failures, and
+/// truncated FDs. Falls back to `lseek(SEEK_END)` when `fstat.st_size == 0`
+/// (as some DMA-BUF exporters report 0) while restoring the original offset.
+#[allow(dead_code)]
+pub fn validate_plane_fd_extent(plane: &DmabufOwnedPlane, height: u32) -> Result<(), &'static str> {
+    let required = u64::from(plane.offset)
+        .checked_add(
+            u64::from(plane.stride)
+                .checked_mul(u64::from(height))
+                .ok_or("dmabuf plane byte size overflow")?,
+        )
+        .ok_or("dmabuf plane offset+size overflow")?;
+
+    let fd = plane.fd.as_raw_fd();
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+        return Err("failed to determine dmabuf fd extent");
+    }
+    if (stat.st_mode & libc::S_IFMT) == libc::S_IFCHR {
+        return Err("dmabuf fd must be a regular file or dma-buf with known extent");
+    }
+    if stat.st_size > 0 {
+        if (stat.st_size as u64) < required {
+            return Err("dmabuf fd smaller than required plane extent");
+        }
+        return Ok(());
+    }
+
+    let saved = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) };
+    if saved < 0 {
+        return Err("failed to determine dmabuf fd extent");
+    }
+    let end = unsafe { libc::lseek(fd, 0, libc::SEEK_END) };
+    let _ = unsafe { libc::lseek(fd, saved, libc::SEEK_SET) };
+    if end < 0 {
+        return Err("failed to determine dmabuf fd extent");
+    }
+    if (end as u64) < required {
+        return Err("dmabuf fd smaller than required plane extent");
+    }
+    Ok(())
+}
+
 /// Returns `true` only when the active Vulkan backend reports DMA-BUF import readiness.
 #[allow(dead_code)]
 pub fn is_dmabuf_import_supported(vulkan: &VulkanBackend) -> bool {
@@ -91,6 +148,7 @@ pub fn import_dmabuf_plane(
         return Err("dmabuf format/modifier not supported by active GPU");
     }
     let plane = req.planes.pop().ok_or("dmabuf bridge missing plane")?;
+    validate_plane_fd_extent(&plane, req.height)?;
     vulkan.import_dmabuf_image(DmabufImportRequest {
         fd: plane.fd,
         width: req.width,
@@ -146,6 +204,7 @@ pub fn import_and_readback_rgba(
 ) -> Result<Vec<u32>, &'static str> {
     let width = req.width;
     let height = req.height;
+    let drm_fourcc = req.drm_fourcc;
     let expected_pixels = usize::try_from(
         u64::from(width).checked_mul(u64::from(height)).ok_or("dmabuf pixel count overflow")?,
     )
@@ -153,7 +212,7 @@ pub fn import_and_readback_rgba(
 
     let handle = import_dmabuf_plane(vulkan, req)?;
     let guard = HandleGuard::new(vulkan, handle.clone());
-    let pixels = match vulkan.readback_dmabuf_image_rgba(&handle) {
+    let mut pixels = match vulkan.readback_dmabuf_image_rgba(&handle) {
         Ok(pixels) => pixels,
         Err(err) => {
             if !vulkan.is_dmabuf_image_active(&handle) {
@@ -171,6 +230,7 @@ pub fn import_and_readback_rgba(
         return Err("dmabuf readback pixel count mismatch");
     }
     guard.release()?;
+    normalize_dmabuf_pixel_alpha(drm_fourcc, &mut pixels);
     Ok(pixels)
 }
 
@@ -291,5 +351,76 @@ mod tests {
         };
         assert!(import_and_readback_rgba(&backend, req).is_err());
         assert_eq!(backend.imported_dmabuf_count(), 0);
+    }
+
+    #[test]
+    fn normalize_alpha_forces_opaque_only_for_xrgb() {
+        let mut xrgb = [0x00ff_00ff_u32, 0x1234_5678];
+        normalize_dmabuf_pixel_alpha(DRM_FORMAT_XRGB8888, &mut xrgb);
+        assert_eq!(xrgb, [0xffff_00ff, 0xff34_5678]);
+
+        let mut argb = [0x00ff_00ff_u32, 0x1234_5678];
+        normalize_dmabuf_pixel_alpha(DRM_FORMAT_ARGB8888, &mut argb);
+        assert_eq!(argb, [0x00ff_00ff, 0x1234_5678]);
+
+        let mut other = [0x00ff_00ff_u32];
+        normalize_dmabuf_pixel_alpha(0, &mut other);
+        assert_eq!(other, [0x00ff_00ff]);
+    }
+
+    #[test]
+    fn validate_plane_fd_extent_accepts_exact_size_and_rejects_short_fd() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(16).unwrap();
+        let plane = DmabufOwnedPlane {
+            plane_idx: 0,
+            fd: OwnedFd::from(file),
+            offset: 0,
+            stride: 8,
+            modifier: 0,
+        };
+        assert!(validate_plane_fd_extent(&plane, 2).is_ok());
+
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(15).unwrap();
+        let plane = DmabufOwnedPlane {
+            plane_idx: 0,
+            fd: OwnedFd::from(file),
+            offset: 0,
+            stride: 8,
+            modifier: 0,
+        };
+        assert_eq!(
+            validate_plane_fd_extent(&plane, 2),
+            Err("dmabuf fd smaller than required plane extent")
+        );
+    }
+
+    #[test]
+    fn validate_plane_fd_extent_accounts_for_offset() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(20).unwrap();
+        let plane = DmabufOwnedPlane {
+            plane_idx: 0,
+            fd: OwnedFd::from(file),
+            offset: 4,
+            stride: 8,
+            modifier: 0,
+        };
+        assert!(validate_plane_fd_extent(&plane, 2).is_ok());
+
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(19).unwrap();
+        let plane = DmabufOwnedPlane {
+            plane_idx: 0,
+            fd: OwnedFd::from(file),
+            offset: 4,
+            stride: 8,
+            modifier: 0,
+        };
+        assert_eq!(
+            validate_plane_fd_extent(&plane, 2),
+            Err("dmabuf fd smaller than required plane extent")
+        );
     }
 }
