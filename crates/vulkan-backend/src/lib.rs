@@ -190,6 +190,7 @@ struct ImportedDmabufRecord {
     width: u32,
     height: u32,
     current_layout: vk::ImageLayout,
+    external_ownership_acquired: bool,
     in_flight_fence: vk::Fence,
 }
 
@@ -291,6 +292,7 @@ struct VulkanBackendInner {
     device: Option<Device>,
     physical_device: vk::PhysicalDevice,
     compute_queue: vk::Queue,
+    compute_queue_family_index: u32,
     backend_instance_id: u64,
     dmabuf_import_enabled: bool,
     dmabuf_generation: u64,
@@ -535,6 +537,7 @@ impl VulkanBackend {
                 device: None,
                 physical_device: vk::PhysicalDevice::null(),
                 compute_queue: vk::Queue::null(),
+                compute_queue_family_index: 0,
                 backend_instance_id: NEXT_BACKEND_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
                 dmabuf_import_enabled: false,
                 dmabuf_generation: 1,
@@ -794,7 +797,8 @@ impl VulkanBackend {
                 memory_size: mem_reqs.size,
                 width: request.width,
                 height: request.height,
-                current_layout: vk::ImageLayout::UNDEFINED,
+                current_layout: vk::ImageLayout::GENERAL,
+                external_ownership_acquired: false,
                 in_flight_fence: vk::Fence::null(),
             },
         );
@@ -838,6 +842,7 @@ impl VulkanBackend {
         };
         let command_pool = inner.command_pool;
         let compute_queue = inner.compute_queue;
+        let compute_queue_family_index = inner.compute_queue_family_index;
         let physical_device = inner.physical_device;
         if command_pool == vk::CommandPool::null() || compute_queue == vk::Queue::null() {
             return Err("vulkan compute queue or command pool unavailable");
@@ -845,11 +850,12 @@ impl VulkanBackend {
         let Some(record) = inner.imported_dmabuf_images.get(&handle.id) else {
             return Err("unknown or already released dmabuf image handle");
         };
-        let (image, width, height, old_layout, existing_fence) = (
+        let (image, width, height, old_layout, external_acquired, existing_fence) = (
             record.image,
             record.width,
             record.height,
             record.current_layout,
+            record.external_ownership_acquired,
             record.in_flight_fence,
         );
         if existing_fence != vk::Fence::null() {
@@ -962,11 +968,26 @@ impl VulkanBackend {
         let record_res = (|| -> Result<(), vk::Result> {
             unsafe {
                 device.begin_command_buffer(cmd_buf, &begin_info)?;
+                let (src_qfi, dst_qfi, src_access) = if !external_acquired {
+                    // First readback acquires queue-family ownership from the external producer.
+                    // Per Vulkan QFOT rules, srcAccessMask is ignored on the acquire side.
+                    (
+                        vk::QUEUE_FAMILY_EXTERNAL,
+                        compute_queue_family_index,
+                        vk::AccessFlags::empty(),
+                    )
+                } else {
+                    (
+                        vk::QUEUE_FAMILY_IGNORED,
+                        vk::QUEUE_FAMILY_IGNORED,
+                        vk::AccessFlags::TRANSFER_READ,
+                    )
+                };
                 let barrier = vk::ImageMemoryBarrier::builder()
                     .old_layout(old_layout)
                     .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .src_queue_family_index(src_qfi)
+                    .dst_queue_family_index(dst_qfi)
                     .image(image)
                     .subresource_range(vk::ImageSubresourceRange {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -975,7 +996,7 @@ impl VulkanBackend {
                         base_array_layer: 0,
                         layer_count: 1,
                     })
-                    .src_access_mask(vk::AccessFlags::empty())
+                    .src_access_mask(src_access)
                     .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
                 device.cmd_pipeline_barrier(
                     cmd_buf,
@@ -1076,6 +1097,7 @@ impl VulkanBackend {
         if record_res.is_ok() {
             if let Some(rec) = inner.imported_dmabuf_images.get_mut(&handle.id) {
                 rec.current_layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+                rec.external_ownership_acquired = true;
             }
             pixels.ok_or("failed to map dmabuf readback staging memory")
         } else {
@@ -1444,6 +1466,7 @@ impl VulkanBackend {
             device_name,
         };
         inner.dmabuf_import_enabled = dmabuf_import_enabled;
+        inner.compute_queue_family_index = queue_family_index;
         pending.commit(inner, physical_device, compute_queue);
         Ok(capabilities)
     }
@@ -2908,6 +2931,45 @@ mod tests {
             (owned, image, mem)
         };
 
+        // Exercise real Linux DMA_BUF_IOCTL_SYNC (START|READ, END|READ) on exported RADV FD.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
+            }
+            #[repr(C)]
+            struct DmaBufSync {
+                flags: u64,
+            }
+            const DMA_BUF_SYNC_READ: u64 = 1 << 0;
+            const DMA_BUF_SYNC_START: u64 = 0 << 2;
+            const DMA_BUF_SYNC_END: u64 = 1 << 2;
+            const DMA_BUF_IOCTL_SYNC: std::ffi::c_ulong = 0x4008_6200;
+            let start = DmaBufSync { flags: DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
+            let end = DmaBufSync { flags: DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ };
+            let rc_start = unsafe {
+                ioctl(
+                    export_fd.as_raw_fd(),
+                    DMA_BUF_IOCTL_SYNC,
+                    &start as *const DmaBufSync as *mut std::ffi::c_void,
+                )
+            };
+            let rc_end = unsafe {
+                ioctl(
+                    export_fd.as_raw_fd(),
+                    DMA_BUF_IOCTL_SYNC,
+                    &end as *const DmaBufSync as *mut std::ffi::c_void,
+                )
+            };
+            println!(
+                "dmabuf_real_ioctl_sync device={} rc_start={} rc_end={}",
+                info.device_name, rc_start, rc_end
+            );
+            assert_eq!(rc_start, 0, "DMA_BUF_IOCTL_SYNC START|READ failed");
+            assert_eq!(rc_end, 0, "DMA_BUF_IOCTL_SYNC END|READ failed");
+        }
+
         let before_bytes = backend.metrics().current_gpu_allocation_bytes;
         let handle = backend
             .import_dmabuf_image(DmabufImportRequest {
@@ -3003,6 +3065,7 @@ mod tests {
                     width: 64,
                     height: 64,
                     current_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    external_ownership_acquired: true,
                     in_flight_fence: vk::Fence::null(),
                 }),
             });
