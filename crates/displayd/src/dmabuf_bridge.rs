@@ -112,6 +112,10 @@ impl<'a> HandleGuard<'a> {
         Self { vulkan, handle: Some(handle) }
     }
 
+    fn defuse(mut self) {
+        self.handle = None;
+    }
+
     fn release(mut self) -> Result<(), &'static str> {
         if let Some(handle) = self.handle.take() {
             self.vulkan.release_dmabuf_image(handle)
@@ -149,14 +153,24 @@ pub fn import_and_readback_rgba(
 
     let handle = import_dmabuf_plane(vulkan, req)?;
     let guard = HandleGuard::new(vulkan, handle.clone());
-    let readback = vulkan.readback_dmabuf_image_rgba(&handle);
-    let release = guard.release();
-
-    let pixels = readback?;
-    release?;
+    let pixels = match vulkan.readback_dmabuf_image_rgba(&handle) {
+        Ok(pixels) => pixels,
+        Err(err) => {
+            if !vulkan.is_dmabuf_image_active(&handle) {
+                // Ownership of the in-flight image moved into vulkan-backend quarantine;
+                // do not attempt to release it here.
+                guard.defuse();
+            } else {
+                let _ = guard.release();
+            }
+            return Err(err);
+        }
+    };
     if pixels.len() != expected_pixels {
+        let _ = guard.release();
         return Err("dmabuf readback pixel count mismatch");
     }
+    guard.release()?;
     Ok(pixels)
 }
 
