@@ -98,7 +98,8 @@ pub fn validate_plane_fd_extent(plane: &DmabufOwnedPlane, height: u32) -> Result
     if unsafe { libc::fstat(fd, &mut stat) } != 0 {
         return Err("failed to determine dmabuf fd extent");
     }
-    if (stat.st_mode & libc::S_IFMT) == libc::S_IFCHR {
+    let file_type = stat.st_mode & libc::S_IFMT;
+    if file_type == libc::S_IFCHR || file_type == libc::S_IFIFO || file_type == libc::S_IFSOCK {
         return Err("dmabuf fd must be a regular file or dma-buf with known extent");
     }
     if stat.st_size > 0 {
@@ -158,7 +159,10 @@ fn dma_buf_ioctl_sync(fd: RawFd, flags: u64) -> Result<(), io::Error> {
     }
 }
 
-/// RAII guard for external producer synchronization via `DMA_BUF_IOCTL_SYNC`.
+/// RAII guard for **CPU-side cache coherency only** via `DMA_BUF_IOCTL_SYNC`.
+///
+/// This does NOT synchronize GPU execution or replace Vulkan QFOT / `VkFence`
+/// (or explicit sync_file fences). Use it solely to bracket direct CPU mappings.
 #[allow(dead_code)]
 pub struct DmabufReadSyncGuard {
     fd: RawFd,
@@ -337,8 +341,21 @@ pub fn import_and_readback_rgba(
         }
     };
     if pixels.len() != expected_pixels {
-        let _ = guard.release();
+        let _ = vulkan.release_dmabuf_to_external(&handle);
+        if !vulkan.is_dmabuf_image_active(&handle) {
+            guard.defuse();
+        } else {
+            let _ = guard.release();
+        }
         return Err("dmabuf readback pixel count mismatch");
+    }
+    if let Err(err) = vulkan.release_dmabuf_to_external(&handle) {
+        if !vulkan.is_dmabuf_image_active(&handle) {
+            guard.defuse();
+        } else {
+            let _ = guard.release();
+        }
+        return Err(err);
     }
     guard.release()?;
     normalize_dmabuf_pixel_alpha(drm_fourcc, &mut pixels);

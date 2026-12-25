@@ -1105,6 +1105,147 @@ impl VulkanBackend {
         }
     }
 
+    /// Releases queue-family ownership of an imported DMA-BUF image back to
+    /// `VK_QUEUE_FAMILY_EXTERNAL` (`TRANSFER_SRC_OPTIMAL -> GENERAL`) so an
+    /// external producer can safely reuse the buffer.
+    ///
+    /// Idempotent when ownership is already external. If waiting on the release
+    /// fence times out or fails (including `DEVICE_LOST`), the image, command
+    /// buffer, and fence are quarantined together until safe reclamation.
+    pub fn release_dmabuf_to_external(&self, handle: &DmabufImageHandle) -> Result<(), &'static str> {
+        let mut inner = self.inner.lock();
+        Self::reap_quarantined_dmabuf_locked(&mut inner);
+        if handle.backend_instance_id != inner.backend_instance_id
+            || handle.generation != inner.dmabuf_generation
+        {
+            return Err("dmabuf image handle backend identity or generation mismatch");
+        }
+        let Some(device) = inner.device.clone() else {
+            return Err("vulkan backend not initialized");
+        };
+        let command_pool = inner.command_pool;
+        let compute_queue = inner.compute_queue;
+        let compute_queue_family_index = inner.compute_queue_family_index;
+        if command_pool == vk::CommandPool::null() || compute_queue == vk::Queue::null() {
+            return Err("vulkan compute queue or command pool unavailable");
+        }
+        let Some(record) = inner.imported_dmabuf_images.get(&handle.id) else {
+            return Err("unknown or already released dmabuf image handle");
+        };
+        let (image, old_layout, external_acquired, existing_fence) = (
+            record.image,
+            record.current_layout,
+            record.external_ownership_acquired,
+            record.in_flight_fence,
+        );
+        if existing_fence != vk::Fence::null() {
+            let waited =
+                unsafe { device.wait_for_fences(&[existing_fence], true, DMABUF_FENCE_TIMEOUT_NS) };
+            if waited.is_err() {
+                return Err("previous dmabuf image fence timed out; preserving resources");
+            }
+            unsafe { device.destroy_fence(existing_fence, None) };
+            if let Some(rec) = inner.imported_dmabuf_images.get_mut(&handle.id) {
+                rec.in_flight_fence = vk::Fence::null();
+            }
+        }
+        if !external_acquired {
+            return Ok(());
+        }
+
+        let cmd_alloc = vk::CommandBufferAllocateInfo::builder()
+            .command_pool(command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let cmd_buf = match unsafe { device.allocate_command_buffers(&cmd_alloc) } {
+            Ok(bufs) => bufs[0],
+            Err(_) => return Err("failed to allocate dmabuf release command buffer"),
+        };
+        let fence = match unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) } {
+            Ok(f) => f,
+            Err(_) => {
+                unsafe {
+                    device.free_command_buffers(command_pool, &[cmd_buf]);
+                }
+                return Err("failed to create dmabuf release fence");
+            }
+        };
+
+        let begin_info = vk::CommandBufferBeginInfo::builder()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        let mut submitted = false;
+        let record_res = (|| -> Result<(), vk::Result> {
+            unsafe {
+                device.begin_command_buffer(cmd_buf, &begin_info)?;
+                // Per Vulkan QFOT rules, dstAccessMask is ignored on the release side.
+                // Readback only performed TRANSFER_READ, so no writes need making available.
+                let barrier = vk::ImageMemoryBarrier::builder()
+                    .old_layout(old_layout)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(compute_queue_family_index)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                    .image(image)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::empty());
+                device.cmd_pipeline_barrier(
+                    cmd_buf,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[barrier.build()],
+                );
+                device.end_command_buffer(cmd_buf)?;
+                let cmd_bufs = [cmd_buf];
+                let submit = vk::SubmitInfo::builder().command_buffers(&cmd_bufs);
+                device.queue_submit(compute_queue, &[submit.build()], fence)?;
+                submitted = true;
+                device.wait_for_fences(&[fence], true, DMABUF_FENCE_TIMEOUT_NS)?;
+            }
+            Ok(())
+        })();
+
+        if submitted && record_res.is_err() {
+            inner.metrics.timed_out_submissions =
+                inner.metrics.timed_out_submissions.saturating_add(1);
+            let image_record = inner.imported_dmabuf_images.remove(&handle.id);
+            if let Some(ref rec) = image_record {
+                debug_assert_eq!(rec.in_flight_fence, vk::Fence::null());
+            }
+            inner.quarantined_dmabuf_readbacks.push(QuarantinedDmabufReadback {
+                fence,
+                command_buffer: cmd_buf,
+                staging_buffer: vk::Buffer::null(),
+                staging_memory: vk::DeviceMemory::null(),
+                staging_size: 0,
+                image_record,
+            });
+            return Err("dmabuf external release fence timed out or failed; resources quarantined");
+        }
+
+        unsafe {
+            device.destroy_fence(fence, None);
+            device.free_command_buffers(command_pool, &[cmd_buf]);
+        }
+        if record_res.is_ok() {
+            if let Some(rec) = inner.imported_dmabuf_images.get_mut(&handle.id) {
+                rec.current_layout = vk::ImageLayout::GENERAL;
+                rec.external_ownership_acquired = false;
+            }
+            Ok(())
+        } else {
+            Err("failed to execute GPU dmabuf external release barrier")
+        }
+    }
+
     /// Synchronizes image-scoped fence work and releases a persistently imported DMA-BUF image once.
     pub fn release_dmabuf_image(&self, handle: DmabufImageHandle) -> Result<(), &'static str> {
         let mut inner = self.inner.lock();
@@ -3006,8 +3147,23 @@ mod tests {
             .expect("real GPU DMA-BUF readback must succeed");
         assert_eq!(pixels.len(), (width * height) as usize);
         assert_eq!(pixels, expected, "all imported DMA-BUF pixels must match producer pattern");
+        // Verify QFOT release back to VK_QUEUE_FAMILY_EXTERNAL and idempotent re-release.
+        backend
+            .release_dmabuf_to_external(&handle)
+            .expect("release dmabuf ownership back to external queue");
+        backend
+            .release_dmabuf_to_external(&handle)
+            .expect("repeated external release must be idempotent");
+        // Re-acquire and read back again to verify buffer reuse after ownership return.
+        let pixels_reuse = backend
+            .readback_dmabuf_image_rgba(&handle)
+            .expect("re-acquire and readback after external release must succeed");
+        assert_eq!(pixels_reuse, expected, "reused DMA-BUF pixels must match exactly");
+        backend
+            .release_dmabuf_to_external(&handle)
+            .expect("second release back to external queue");
         println!(
-            "dmabuf_real_readback device={} pixels={} first_pixel=0x{:08x} last_pixel=0x{:08x} exact_match=true",
+            "dmabuf_real_readback device={} pixels={} first_pixel=0x{:08x} last_pixel=0x{:08x} exact_match=true reuse_match=true",
             info.device_name,
             pixels.len(),
             pixels[0],
