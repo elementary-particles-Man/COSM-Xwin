@@ -3109,6 +3109,31 @@ mod tests {
             );
             assert_eq!(rc_start, 0, "DMA_BUF_IOCTL_SYNC START|READ failed");
             assert_eq!(rc_end, 0, "DMA_BUF_IOCTL_SYNC END|READ failed");
+
+            // Also verify real kernel DMA_BUF_IOCTL_EXPORT_SYNC_FILE on the exported RADV FD.
+            #[repr(C)]
+            struct DmaBufExportSyncFile {
+                flags: u32,
+                fd: i32,
+            }
+            const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: std::ffi::c_ulong = 0xC008_6202;
+            let mut exp = DmaBufExportSyncFile { flags: DMA_BUF_SYNC_READ as u32, fd: -1 };
+            let rc_exp = unsafe {
+                ioctl(
+                    export_fd.as_raw_fd(),
+                    DMA_BUF_IOCTL_EXPORT_SYNC_FILE,
+                    &mut exp as *mut DmaBufExportSyncFile as *mut std::ffi::c_void,
+                )
+            };
+            println!(
+                "dmabuf_real_export_sync_file device={} rc={} sync_fd_valid={}",
+                info.device_name,
+                rc_exp,
+                exp.fd >= 0
+            );
+            assert_eq!(rc_exp, 0, "DMA_BUF_IOCTL_EXPORT_SYNC_FILE failed");
+            assert!(exp.fd >= 0, "exported sync_file fd must be valid");
+            let _sync_fd = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(exp.fd) };
         }
 
         let before_bytes = backend.metrics().current_gpu_allocation_bytes;

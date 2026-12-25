@@ -6,7 +6,8 @@
 
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::io::RawFd;
+use std::os::unix::io::{FromRawFd, OwnedFd, RawFd};
+use std::time::{Duration, Instant};
 use vulkan_backend::{DmabufImageHandle, DmabufImportRequest, VulkanBackend};
 use wayland_wire::linux_dmabuf::{
     DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DmabufOwnedPlane, MAX_DMABUF_DIMENSION,
@@ -156,6 +157,78 @@ fn dma_buf_ioctl_sync(fd: RawFd, flags: u64) -> Result<(), io::Error> {
             continue;
         }
         return Err(err);
+    }
+}
+
+/// Linux `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` / `IMPORT_SYNC_FILE` ABI matching `<linux/dma-buf.h>`.
+#[allow(dead_code)]
+pub const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: libc::c_ulong = 0xC008_6202;
+#[allow(dead_code)]
+pub const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: libc::c_ulong = 0x4008_6203;
+
+#[repr(C)]
+pub struct DmaBufExportSyncFile {
+    pub flags: u32,
+    pub fd: i32,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+pub struct DmaBufImportSyncFile {
+    pub flags: u32,
+    pub fd: i32,
+}
+
+/// Exports an implicit-sync read `sync_file` FD representing all in-flight
+/// producer writes on `dmabuf_fd` (`DMA_BUF_IOCTL_EXPORT_SYNC_FILE`).
+#[allow(dead_code)]
+pub fn export_dmabuf_read_sync_file(dmabuf_fd: RawFd) -> Result<OwnedFd, &'static str> {
+    let mut arg = DmaBufExportSyncFile { flags: DMA_BUF_SYNC_READ as u32, fd: -1 };
+    loop {
+        let rc = unsafe { libc::ioctl(dmabuf_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &mut arg) };
+        if rc == 0 {
+            break;
+        }
+        if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err("DMA_BUF_IOCTL_EXPORT_SYNC_FILE failed");
+    }
+    if arg.fd < 0 {
+        return Err("DMA_BUF_IOCTL_EXPORT_SYNC_FILE returned invalid fd");
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(arg.fd) })
+}
+
+/// Waits up to `timeout_ms` (bounded; negative timeouts are rejected) for a
+/// `sync_file` FD to signal readiness (`POLLIN`), preserving the deadline across `EINTR`.
+#[allow(dead_code)]
+pub fn wait_sync_file_fd(sync_fd: RawFd, timeout_ms: i32) -> Result<(), &'static str> {
+    if sync_fd < 0 || timeout_ms < 0 {
+        return Err("invalid sync_fd or timeout_ms");
+    }
+    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms as u32));
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+        let mut pfd = libc::pollfd { fd: sync_fd, events: libc::POLLIN, revents: 0 };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout) };
+        if rc == 0 {
+            return Err("dmabuf sync_file wait timed out");
+        }
+        if rc < 0 {
+            if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                if Instant::now() >= deadline {
+                    return Err("dmabuf sync_file wait timed out");
+                }
+                continue;
+            }
+            return Err("dmabuf sync_file poll failed");
+        }
+        if pfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            return Err("dmabuf sync_file reported error");
+        }
+        return Ok(());
     }
 }
 
@@ -562,6 +635,26 @@ mod tests {
     fn dma_buf_sync_ioctl_constant_matches_linux_abi() {
         assert_eq!(std::mem::size_of::<DmaBufSync>(), 8);
         assert_eq!(DMA_BUF_IOCTL_SYNC, 0x4008_6200);
+    }
+
+    #[test]
+    fn dma_buf_sync_file_ioctl_constants_match_linux_abi() {
+        assert_eq!(std::mem::size_of::<DmaBufExportSyncFile>(), 8);
+        assert_eq!(std::mem::size_of::<DmaBufImportSyncFile>(), 8);
+        assert_eq!(DMA_BUF_IOCTL_EXPORT_SYNC_FILE, 0xC008_6202);
+        assert_eq!(DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 0x4008_6203);
+    }
+
+    #[test]
+    fn export_dmabuf_read_sync_file_rejects_regular_file_fd() {
+        let file = tempfile::tempfile().unwrap();
+        assert!(export_dmabuf_read_sync_file(file.as_raw_fd()).is_err());
+    }
+
+    #[test]
+    fn wait_sync_file_fd_rejects_negative_fd_and_unbounded_timeout() {
+        assert!(wait_sync_file_fd(-1, 0).is_err());
+        assert!(wait_sync_file_fd(0, -1).is_err());
     }
 
     #[test]
