@@ -29,6 +29,7 @@ pub mod registry;
 pub mod relative_pointer;
 pub mod screencopy;
 pub mod server;
+pub mod session_lock;
 pub mod shm;
 pub mod signature;
 pub mod single_pixel_buffer;

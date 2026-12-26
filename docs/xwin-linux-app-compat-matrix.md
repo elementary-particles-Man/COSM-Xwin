@@ -46,7 +46,7 @@
 | P1 | `zwp_pointer_gestures_v1` | タッチパッド swipe / pinch / hold（ブラウザ・PDF） | **状態機械実装済み（未広告）**（`pointer_gestures.rs`: swipe/pinch/hold バインド、上限 256、`wl_pointer` 破棄時クリーンアップ。イベント配信接続まで非広告） |
 | P1 | `zwp_keyboard_shortcuts_inhibit_manager_v1` | VM / RDP / フルスクリーンアプリ / ゲーム | **状態機械実装済み（未広告）**（`keyboard_shortcuts_inhibit.rs`: `(surface, seat)` 重複拒否、上限 128、`active` 状態管理、surface/seat 破棄時クリーンアップ。Authority/フォーカス接続まで非広告） |
 | P1 | `wp_alpha_modifier_v1` | 透明度合成最適化 | **状態機械実装済み（未広告）**（`alpha_modifier.rs`: `already_constructed` 検証、上限 1024、u32 multiplier → u8 スケール変換、surface 破棄時クリーンアップ。合成経路接続まで非広告） |
-| P1 | `ext_session_lock_manager_v1` | ロック画面統合 | **未実装** |
+| P1 | `ext_session_lock_manager_v1` | ロック画面統合 | **状態機械実装済み（未広告）**（`session_lock.rs`: 単一 lock、`output_already_locked`、`invalid_unlock` fail-closed。ロック画面表示・入力 Authority 接続まで非広告） |
 | P2 | `zwlr_foreign_toplevel_manager_v1` | タスクバー・Dock・ウィンドウ切替 | **未実装** |
 | P2 | `zwp_tablet_manager_v2` | Krita / GIMP / Blender（ペンタブ・液タブ） | **未実装** |
 | P2 | `wp_content_type_manager_v1` | 動画 / ゲーム最適化ヒント | **未実装** |
