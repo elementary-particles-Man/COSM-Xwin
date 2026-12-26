@@ -47,12 +47,12 @@
 | P1 | `zwp_keyboard_shortcuts_inhibit_manager_v1` | VM / RDP / フルスクリーンアプリ / ゲーム | **状態機械実装済み（未広告）**（`keyboard_shortcuts_inhibit.rs`: `(surface, seat)` 重複拒否、上限 128、`active` 状態管理、surface/seat 破棄時クリーンアップ。Authority/フォーカス接続まで非広告） |
 | P1 | `wp_alpha_modifier_v1` | 透明度合成最適化 | **状態機械実装済み（未広告）**（`alpha_modifier.rs`: `already_constructed` 検証、上限 1024、u32 multiplier → u8 スケール変換、surface 破棄時クリーンアップ。合成経路接続まで非広告） |
 | P1 | `ext_session_lock_manager_v1` | ロック画面統合 | **状態機械実装済み（未広告）**（`session_lock.rs`: 単一 lock、`output_already_locked`、`invalid_unlock` fail-closed。ロック画面表示・入力 Authority 接続まで非広告） |
-| P2 | `zwlr_foreign_toplevel_manager_v1` | タスクバー・Dock・ウィンドウ切替 | **未実装** |
-| P2 | `zwp_tablet_manager_v2` | Krita / GIMP / Blender（ペンタブ・液タブ） | **未実装** |
-| P2 | `wp_content_type_manager_v1` | 動画 / ゲーム最適化ヒント | **未実装** |
-| P2 | `wp_tearing_control_manager_v1` | 低遅延フルスクリーンゲーム | **未実装** |
-| P2 | `wp_color_management_v1` | HDR / 広色域アプリ | **未実装** |
-| P2 | `wp_fifo_manager_v1` / `wp_commit_timing_manager_v1` | フレームペーシング精度 | **未実装** |
+| P2 | `zwlr_foreign_toplevel_manager_v1` | タスクバー・Dock・ウィンドウ切替 | **状態機械実装済み（未広告）**（`foreign_toplevel.rs`: title/app_id/state 管理、上限 512。`xdg_toplevel` 連携まで非広告） |
+| P2 | `zwp_tablet_manager_v2` | Krita / GIMP / Blender（ペンタブ・液タブ） | **状態機械実装済み（未広告）**（`tablet.rs`: seat/tool 管理、pressure 範囲検証、seat 破棄時クリーンアップ。evdev 連携まで非広告） |
+| P2 | `wp_content_type_manager_v1` | 動画 / ゲーム最適化ヒント | **状態機械実装済み（未広告）**（`content_type.rs`: none/photo/video/game 検証、上限 1024、`already_constructed`。出力最適化接続まで非広告） |
+| P2 | `wp_tearing_control_manager_v1` | 低遅延フルスクリーンゲーム | **状態機械実装済み（未広告）**（`tearing_control.rs`: vsync/async 検証、上限 256、`tearing_control_exists`。DRM/KMS async flip 接続まで非広告） |
+| P2 | `wp_color_management_v1` | HDR / 広色域アプリ | **状態機械実装済み（未広告）**（`color_management.rs`: primaries/transfer function enum 検証、上限 512。HDR パイプライン接続まで非広告） |
+| P2 | `wp_fifo_manager_v1` / `wp_commit_timing_manager_v1` | フレームペーシング精度 | **状態機械実装済み（未広告）**（`fifo.rs`, `commit_timing.rs`: barrier 状態・nsec/overflow 検証、上限 512。スケジューラ接続まで非広告） |
 
 ## 2. X11 互換（`LeyerX11/`）
 
