@@ -36,7 +36,10 @@ cargo run -p compd -- --commit-demo
 # 4. Verify lockd IPC
 echo "==> Starting lockd"
 cargo run -p lockd -- --serve-ipc --once &
-sleep 1
+for _ in $(seq 1 50); do
+  [[ -S "$WAYBROKER_RUNTIME_DIR/lockd.sock" ]] && break
+  sleep 0.2
+done
 echo "==> Sending lock command"
 python3 -c 'import socket; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect("'"$WAYBROKER_RUNTIME_DIR"'/lockd.sock"); s.sendall(b"{\"source\":\"sessiond\",\"destination\":\"lockd\",\"kind\":{\"kind\":\"lock-command\",\"payload\":{\"op\":\"set-lock-state\",\"state\":\"locked\"}}}\n")'
 
