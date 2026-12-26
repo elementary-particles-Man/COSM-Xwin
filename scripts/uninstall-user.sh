@@ -25,8 +25,18 @@ config_dir="$HOME/.config/tuff-xwin"
 unit_dir="$HOME/.config/systemd/user"
 
 if [[ "$skip_systemd" -eq 0 ]] && command -v systemctl >/dev/null 2>&1; then
-  systemctl --user stop tuff-xwin.target 2>/dev/null || true
-  systemctl --user disable tuff-xwin.target 2>/dev/null || true
+  if [[ -f "$unit_dir/tuff-xwin.target" ]] || systemctl --user is-active --quiet tuff-xwin.target 2>/dev/null; then
+    if ! systemctl --user stop tuff-xwin.target; then
+      echo "failed to stop tuff-xwin.target; aborting uninstall" >&2
+      exit 1
+    fi
+    if systemctl --user is-enabled --quiet tuff-xwin.target 2>/dev/null; then
+      if ! systemctl --user disable tuff-xwin.target; then
+        echo "failed to disable tuff-xwin.target; aborting uninstall" >&2
+        exit 1
+      fi
+    fi
+  fi
 fi
 
 for bin in compd displayd lockd sessiond watchdog waylandd x11bridge xwin-screenshot; do
@@ -47,8 +57,15 @@ for helper in \
   rm -f "$user_bin_dir/$helper"
 done
 
-rm -f "$unit_dir/tuff-xwin.target"
-rm -f "$unit_dir"/tuff-xwin-*.service
+for unit in \
+  tuff-xwin.target \
+  tuff-xwin-displayd.service \
+  tuff-xwin-lockd.service \
+  tuff-xwin-sessiond.service \
+  tuff-xwin-watchdog.service \
+  tuff-xwin-waylandd.service; do
+  rm -f "$unit_dir/$unit"
+done
 
 if [[ "$purge_config" -eq 1 ]]; then
   rm -f "$config_dir/session.env"
@@ -56,7 +73,10 @@ if [[ "$purge_config" -eq 1 ]]; then
 fi
 
 if [[ "$skip_systemd" -eq 0 ]] && command -v systemctl >/dev/null 2>&1; then
-  systemctl --user daemon-reload 2>/dev/null || true
+  if ! systemctl --user daemon-reload; then
+    echo "warning: systemctl --user daemon-reload failed after removing units" >&2
+    exit 1
+  fi
 fi
 
 echo "Uninstalled TUFF-Xwin from $prefix"
