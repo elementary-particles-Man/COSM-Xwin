@@ -45,7 +45,7 @@
 | P1 | `wp_single_pixel_buffer_manager_v1` | GTK4 / wlroots 系 UI | **状態機械実装済み（未広告）**（`single_pixel_buffer.rs`: premultiplied RGBA 検証、上限 1024、ARGB8888 変換。`wl_surface.attach` 合成接続まで非広告） |
 | P1 | `zwp_pointer_gestures_v1` | タッチパッド swipe / pinch / hold（ブラウザ・PDF） | **状態機械実装済み（未広告）**（`pointer_gestures.rs`: swipe/pinch/hold バインド、上限 256、`wl_pointer` 破棄時クリーンアップ。イベント配信接続まで非広告） |
 | P1 | `zwp_keyboard_shortcuts_inhibit_manager_v1` | VM / RDP / フルスクリーンアプリ / ゲーム | **状態機械実装済み（未広告）**（`keyboard_shortcuts_inhibit.rs`: `(surface, seat)` 重複拒否、上限 128、`active` 状態管理、surface/seat 破棄時クリーンアップ。Authority/フォーカス接続まで非広告） |
-| P1 | `wp_alpha_modifier_v1` | 透明度合成最適化 | **未実装** |
+| P1 | `wp_alpha_modifier_v1` | 透明度合成最適化 | **状態機械実装済み（未広告）**（`alpha_modifier.rs`: `already_constructed` 検証、上限 1024、u32 multiplier → u8 スケール変換、surface 破棄時クリーンアップ。合成経路接続まで非広告） |
 | P1 | `ext_session_lock_manager_v1` | ロック画面統合 | **未実装** |
 | P2 | `zwlr_foreign_toplevel_manager_v1` | タスクバー・Dock・ウィンドウ切替 | **未実装** |
 | P2 | `zwp_tablet_manager_v2` | Krita / GIMP / Blender（ペンタブ・液タブ） | **未実装** |

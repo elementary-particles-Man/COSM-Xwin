@@ -1,4 +1,5 @@
 pub mod accel;
+pub mod alpha_modifier;
 pub mod args;
 pub mod client;
 pub mod codec;
