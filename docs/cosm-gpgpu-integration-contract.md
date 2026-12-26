@@ -27,7 +27,7 @@
 | **`COSM-Xwin`** | Linux アプリケーション互換サブカーネル（非 GUI を含む全 Linux アプリ実行互換）。Linux / Windows 両方の **GUI Authority（compositor）** を担う |
 | **`RustNT`** | 併存する Windows 互換カーネル |
 
-- **既存機能委譲（重複実装の禁止）**: 統合配備では、既存モジュール（`COSM-GPGPU` を含む `COSM-KERNEL` 側機能）へ委譲し、カーネル ABI を本リポジトリ側で単独定義しない。
+- **既存機能委譲（重複実装の禁止）**: 「サブカーネル」は論理的な互換責務を指し、独立カーネル実装は不要。カーネル機能は `COSM-KERNEL` が提供し、統合配備では既存モジュール（`COSM-GPGPU` を含む `COSM-KERNEL` 側機能）へ委譲する。カーネル ABI の本リポジトリ側での単独定義および重複カーネル実装を行わない。
 - **障害分離の維持**: compositor がクラッシュしてもカーネルやユーザーセッション全体を巻き込まない境界（`displayd` / `compd` / `waylandd` / `lockd` / `sessiond` / `watchdog`）を維持する。
 - **Linux 単体実行の維持**: 統合配備を見据えつつも、既存 Linux 上で独立起動・検証可能な構成を維持する。
 - **GPGPU / TASM 進化余地の維持**: `COSM-GPGPU` の dispatch・`ASM optimizer` 進化を妨げる固定ハードウェア仮定や重複 compute 実装を持ち込まない。

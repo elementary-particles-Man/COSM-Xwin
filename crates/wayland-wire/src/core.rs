@@ -1,9 +1,21 @@
 use crate::{
-    data_device::DataDeviceManager,
-    fractional_scale::FractionalScaleManager,
+    alpha_modifier::AlphaModifierState,
+    color_management::ColorManagementState,
+    commit_timing::CommitTimingState,
+    content_type::ContentTypeState,
     cursor_shape::CursorShapeState,
+    data_device::DataDeviceManager,
+    fifo::FifoState,
+    foreign_toplevel::ForeignToplevelState,
+    fractional_scale::FractionalScaleManager,
     idle_inhibit::IdleInhibitState,
+    keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
+    pointer_gestures::PointerGesturesState,
     primary_selection::PrimarySelectionState,
+    session_lock::SessionLockState,
+    single_pixel_buffer::SinglePixelBufferState,
+    tablet::TabletManagerState,
+    tearing_control::TearingControlState,
     xdg_activation::XdgActivationState,
     image_copy_capture::ImageCopyCaptureManager,
     ime_backend::{FakeImeBackend, ImeBackend},
@@ -79,6 +91,20 @@ pub struct HeadlessWireCore {
     pub xdg_activation: XdgActivationState,
     pub relative_pointer: RelativePointerState,
     pub pointer_constraints: PointerConstraintsState,
+    // P1/P2 state machines integrated for lifecycle/cleanup; kept unadvertised
+    // in `globals` until compositor/input/output E2E delivery is verified.
+    pub single_pixel_buffer: SinglePixelBufferState,
+    pub pointer_gestures: PointerGesturesState,
+    pub keyboard_shortcuts_inhibit: KeyboardShortcutsInhibitState,
+    pub alpha_modifier: AlphaModifierState,
+    pub session_lock: SessionLockState,
+    pub content_type: ContentTypeState,
+    pub tearing_control: TearingControlState,
+    pub fifo: FifoState,
+    pub commit_timing: CommitTimingState,
+    pub foreign_toplevel: ForeignToplevelState,
+    pub tablet: TabletManagerState,
+    pub color_management: ColorManagementState,
     globals: Vec<WireGlobal>,
     real_outputs: Vec<(String, i32, i32, i32, i32, u32, u32)>,
     surface_output_membership:
@@ -121,6 +147,18 @@ impl Default for HeadlessWireCore {
             xdg_activation: XdgActivationState::new(),
             relative_pointer: RelativePointerState::new(),
             pointer_constraints: PointerConstraintsState::new(),
+            single_pixel_buffer: SinglePixelBufferState::new(),
+            pointer_gestures: PointerGesturesState::new(),
+            keyboard_shortcuts_inhibit: KeyboardShortcutsInhibitState::new(),
+            alpha_modifier: AlphaModifierState::new(),
+            session_lock: SessionLockState::new(),
+            content_type: ContentTypeState::new(),
+            tearing_control: TearingControlState::new(),
+            fifo: FifoState::new(),
+            commit_timing: CommitTimingState::new(),
+            foreign_toplevel: ForeignToplevelState::new(),
+            tablet: TabletManagerState::new(),
+            color_management: ColorManagementState::new(),
             globals: Vec::new(),
             real_outputs: Vec::new(),
             surface_output_membership: std::collections::HashMap::new(),
@@ -1390,6 +1428,13 @@ impl HeadlessWireCore {
             self.registry.destroy_object(inhibitor_id)?;
         }
         self.xdg_activation.surface_destroyed(surface_id);
+        self.keyboard_shortcuts_inhibit.remove_surface(surface_id);
+        self.alpha_modifier.remove_surface(surface_id);
+        self.content_type.remove_surface(surface_id);
+        self.tearing_control.remove_surface(surface_id);
+        self.fifo.remove_surface(surface_id);
+        self.commit_timing.remove_surface(surface_id);
+        self.color_management.remove_surface(surface_id);
         for event in self.pointer_constraints.surface_destroyed(surface_id) {
             self.events_out.push(event);
         }
