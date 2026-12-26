@@ -13,6 +13,7 @@ pub mod image_copy_capture;
 pub mod ime_backend;
 pub mod input;
 pub mod input_method;
+pub mod keyboard_shortcuts_inhibit;
 pub mod layer_shell;
 pub mod linux_dmabuf;
 pub mod output;
