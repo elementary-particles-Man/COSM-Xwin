@@ -1,3 +1,5 @@
+pub mod atoms;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use waybroker_common::{FocusTarget, SurfacePlacement, SurfaceSnapshot, WaylandSelectionState};

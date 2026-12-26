@@ -56,8 +56,8 @@
 
 ## 2. X11 互換（`LeyerX11/`）
 
-- 現状: `layerx11-common` と `x11bridge` による最小 rootless scene commit。
-- 未対応: ICCCM / EWMH 完全対応、CLIPBOARD / PRIMARY / XA_TARGETS selection 変換、Xrandr、Xinput2、GLX / DRI3 経由の GPU 描画、Xwayland 統合。
+- 現状: `layerx11-common` と `x11bridge` による最小 rootless scene commit に加え、`atoms.rs` で EWMH `_NET_WM_WINDOW_TYPE_*` / `_NET_WM_STATE_*` 往復変換と `XA_TARGETS` ↔ MIME マッピング（重複排除・上限 64）を追加済み。
+- 未対応: 実 X11 サーバー/Xwayland 上での ICCCM / EWMH 完全処理、実 CLIPBOARD / PRIMARY FD 転送、Xrandr、Xinput2、GLX / DRI3 経由の GPU 描画。
 
 ## 3. 描画 API / GUI Toolkit 検証状態
 
