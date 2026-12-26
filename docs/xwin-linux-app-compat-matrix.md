@@ -43,7 +43,7 @@
 | :--- | :--- | :--- | :--- |
 | P0 | `zwp_linux_dmabuf_v1` (v4/v5) | Chrome / Firefox / Electron / SDL / Vulkan / OpenGL / 動画再生 | **検証・状態機械・内部 bridge・実機 RADV 往復 E2E 済み（未広告）**（`linux_dmabuf.rs` + `displayd/src/dmabuf_bridge.rs` + `vulkan-backend`: `ADMIN-DMABUF-001` quarantine 所有権修正、`reap_quarantined_dmabuf`、`XRGB`/`ARGB` 正規化、FD extent 検証、`VK_QUEUE_FAMILY_EXTERNAL` acquire/release、`DMA_BUF_IOCTL_SYNC` / `EXPORT_SYNC_FILE` 実機 `rc=0`、繰り返し書き込み再利用 `reuse_write_match=true`。`advertise_only_supported_capabilities` に従い、実クライアント GPU 描画 E2E 成立まで global 非広告） |
 | P1 | `wp_single_pixel_buffer_manager_v1` | GTK4 / wlroots 系 UI | **状態機械実装済み（未広告）**（`single_pixel_buffer.rs`: premultiplied RGBA 検証、上限 1024、ARGB8888 変換。`wl_surface.attach` 合成接続まで非広告） |
-| P1 | `zwp_pointer_gestures_v1` | タッチパッド swipe / pinch / hold（ブラウザ・PDF） | **未実装** |
+| P1 | `zwp_pointer_gestures_v1` | タッチパッド swipe / pinch / hold（ブラウザ・PDF） | **状態機械実装済み（未広告）**（`pointer_gestures.rs`: swipe/pinch/hold バインド、上限 256、`wl_pointer` 破棄時クリーンアップ。イベント配信接続まで非広告） |
 | P1 | `zwp_keyboard_shortcuts_inhibit_manager_v1` | VM / RDP / フルスクリーンアプリ / ゲーム | **未実装** |
 | P1 | `wp_alpha_modifier_v1` | 透明度合成最適化 | **未実装** |
 | P1 | `ext_session_lock_manager_v1` | ロック画面統合 | **未実装** |

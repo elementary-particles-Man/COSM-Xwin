@@ -19,6 +19,7 @@ pub mod output;
 pub mod output_management;
 pub mod pixel_ops;
 pub mod pointer_constraints;
+pub mod pointer_gestures;
 pub mod presentation;
 pub mod primary_selection;
 pub mod protocol;
