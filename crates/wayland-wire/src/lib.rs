@@ -28,6 +28,7 @@ pub mod screencopy;
 pub mod server;
 pub mod shm;
 pub mod signature;
+pub mod single_pixel_buffer;
 pub mod subsurface;
 pub mod surface;
 pub mod text_input;

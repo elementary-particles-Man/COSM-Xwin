@@ -3,7 +3,7 @@
 > 最上位要求 (`P0`): **Linux 上で動作する全アプリケーションが COSM-Xwin 単体上でも動作すること**（`SCOPE_REDUCTION_ALLOWED: false`）。
 > 個別アプリ専用の場当たり的修正は禁止し、プロトコル・GUI Toolkit・描画 API・デスクトップ連携の共通基盤で解消する。
 
-更新日: `2026-12-22` / 基準コミット: `61b1768` (`feat/p39-first-real-desktop-20261128`)
+更新日: `2026-12-27` / 基準コミット: `4c5c77c` (`feat/p39-first-real-desktop-20261128`)
 
 ## 1. Wayland Global / Protocol 照合（`crates/wayland-wire/src/core.rs`）
 
@@ -41,8 +41,8 @@
 
 | 優先度 | Protocol | 主な対象アプリ / Toolkit | 状態 |
 | :--- | :--- | :--- | :--- |
-| P0 | `zwp_linux_dmabuf_v1` (v4/v5) | Chrome / Firefox / Electron / SDL / Vulkan / OpenGL / 動画再生 | **検証・状態機械のみ実装済み（未広告）**（`linux_dmabuf.rs`: FD/plane/stride/modifier/overflow/上限検証完備。`advertise_only_supported_capabilities` に従い、GPU import 経路接続まで global 非広告） |
-| P1 | `wp_single_pixel_buffer_manager_v1` | GTK4 / wlroots 系 UI | **未実装** |
+| P0 | `zwp_linux_dmabuf_v1` (v4/v5) | Chrome / Firefox / Electron / SDL / Vulkan / OpenGL / 動画再生 | **検証・状態機械・内部 bridge・実機 RADV 往復 E2E 済み（未広告）**（`linux_dmabuf.rs` + `displayd/src/dmabuf_bridge.rs` + `vulkan-backend`: `ADMIN-DMABUF-001` quarantine 所有権修正、`reap_quarantined_dmabuf`、`XRGB`/`ARGB` 正規化、FD extent 検証、`VK_QUEUE_FAMILY_EXTERNAL` acquire/release、`DMA_BUF_IOCTL_SYNC` / `EXPORT_SYNC_FILE` 実機 `rc=0`、繰り返し書き込み再利用 `reuse_write_match=true`。`advertise_only_supported_capabilities` に従い、実クライアント GPU 描画 E2E 成立まで global 非広告） |
+| P1 | `wp_single_pixel_buffer_manager_v1` | GTK4 / wlroots 系 UI | **状態機械実装済み（未広告）**（`single_pixel_buffer.rs`: premultiplied RGBA 検証、上限 1024、ARGB8888 変換。`wl_surface.attach` 合成接続まで非広告） |
 | P1 | `zwp_pointer_gestures_v1` | タッチパッド swipe / pinch / hold（ブラウザ・PDF） | **未実装** |
 | P1 | `zwp_keyboard_shortcuts_inhibit_manager_v1` | VM / RDP / フルスクリーンアプリ / ゲーム | **未実装** |
 | P1 | `wp_alpha_modifier_v1` | 透明度合成最適化 | **未実装** |
@@ -65,7 +65,7 @@
 | :--- | :--- | :--- | :--- |
 | Host Nested Backend | `displayd` (`nested_wayland`) | Smoke PASS (`a15d6b2`) | `/run/user/1000/wayland-0` 上でダブルバッファ FD 転送確認済み。連続フレーム・両バッファ `busy` 待機再開 E2E は未実施 |
 | 描画 API | CPU SHM (`wl_shm`) | Unit / Mock PASS | ARGB8888 / XRGB8888、alpha source-over、damage clipping |
-| 描画 API | Vulkan (`AMD Radeon RX 7600 XT`) | Real DMA-BUF Exact-Pixel E2E PASS | 必須拡張 4 種 `true`、modifier **22 ペア** 実取得済み。実機 GPU で既知ピクセルパターン書き込み -> `DMA-BUF` FD export -> `vkGetMemoryFdPropertiesKHR` (`fd_bits=0x104`) ∩ `VkImage` (`img_bits=0x7ad`) -> `dedicated=true` import -> `TRANSFER_SRC_OPTIMAL` GPU コピー -> staging readback (**4,096 画素 `exact_match=true`**, `first=0xff000000`, `last=0xffff0fff`) -> 有限 fence/quarantine 保全・予算統合 release **E2E PASS**。`displayd` scene/presentation 接続・実クライアント GPU 描画後の `zwp_linux_dmabuf_v1` global 広告は次工程 |
+| 描画 API | Vulkan (`AMD Radeon RX 7600 XT`) | Real DMA-BUF Reuse-Write E2E PASS (`4c5c77c`) | 必須拡張 4 種 `true`、modifier **22 ペア** 実取得済み。実機 GPU で `DMA_BUF_IOCTL_SYNC` (`rc_start=0 rc_end=0`)、`DMA_BUF_IOCTL_EXPORT_SYNC_FILE` (`rc=0 sync_fd_valid=true`)、既知パターン書き込み -> import (`dedicated=true`, `fd_bits=0x104`, `img_bits=0x7ad`) -> `VK_QUEUE_FAMILY_EXTERNAL` QFOT acquire (`GENERAL -> TRANSFER_SRC_OPTIMAL`) -> GPU copy readback (**4,096 画素 `exact_match=true`**) -> QFOT release -> 同一バッファへの別パターン上書き -> 再取得 readback (**`reuse_match=true reuse_write_match=true`**) -> 有限 fence / quarantine 保全・非ブロッキング reap・予算復元 **E2E PASS**。実クライアント GPU 描画成立後の `zwp_linux_dmabuf_v1` global 広告は次工程 |
 | 描画 API | EGL / OpenGL / DRM-KMS Page Flip | 未検証 | `drm_kms.rs` の単体検証のみ |
 | GUI Toolkit | GTK3 / GTK4 / Qt5 / Qt6 / Electron / Chrome / Firefox / SDL / GLFW / Wine | 未検証 | 個別 PASS を全互換 PASS としない |
 
