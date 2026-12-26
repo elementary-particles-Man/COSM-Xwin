@@ -78,6 +78,8 @@ All document links are relative / すべての文書リンクは相対パスで�
 - [sequence-resume.md](./sequence-resume.md): Baseline sequence for suspend/resume recovery / suspend/resume 復帰時の基準シーケンス
 - [ipc-format.md](./ipc-format.md): IPC envelopes and JSON message schemas / 初期 IPC envelope と JSON message 形状
 - [crash-loop-policy.md](./crash-loop-policy.md): Watchdog restart policy and degraded mode criteria / watchdog の再起動と degraded mode の基準
+- [cosm-gpgpu-integration-contract.md](./cosm-gpgpu-integration-contract.md): `COSM-GPGPU` / `COSM-KERNEL` / `RustNT` integration contract and role boundaries / 統合配置契約・責務境界
+- [xwin-linux-app-compat-matrix.md](./xwin-linux-app-compat-matrix.md): Linux application compatibility matrix (`XWIN-REQ-COMPAT-001`) / Linux アプリ互換性マトリクス
 - [desktop-profiles.md](./desktop-profiles.md): Guidelines for desktop profiles separated from the broker / GUI を broker 本体から分離し、profile として選択する方針
 - [debian-integration.md](./debian-integration.md): Setup for permanent systemd-user integration on Debian / Debian へ user-space 常設統合する手順
 - [linux-distro-socket.md](./linux-distro-socket.md): Linux socket targeting Debian/Ubuntu and Fedora/RHEL / Debian/Ubuntu と Fedora/RHEL 系を first-class support に絞った host socket

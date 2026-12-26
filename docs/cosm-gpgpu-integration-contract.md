@@ -18,3 +18,16 @@
   - 未対応 GPU・未対応 format/modifier は常に fail-closed で拒否し、CPU/SHM 経路を破壊しない。
 - **確認済み実機証跡**:
   - `AMD Radeon RX 7600 XT (RADV NAVI33)`: 必須拡張 4 種すべて `true`、`SAMPLED_IMAGE` 対応 `(format, modifier)` 22 ペア取得済み（`38db822`）。
+
+## 3. COSM-KERNEL / RustNT / COSM-Xwin 統合配置要件
+
+| 構成要素 | 位置づけ・責務 |
+| :--- | :--- |
+| **`COSM-KERNEL`** | プライマリカーネル（統合配備時の下位モジュール権威） |
+| **`COSM-Xwin`** | Linux アプリケーション互換サブカーネル（非 GUI を含む全 Linux アプリ実行互換）。Linux / Windows 両方の **GUI Authority（compositor）** を担う |
+| **`RustNT`** | 併存する Windows 互換カーネル |
+
+- **既存機能委譲（重複実装の禁止）**: 統合配備では、既存モジュール（`COSM-GPGPU` を含む `COSM-KERNEL` 側機能）へ委譲し、カーネル ABI を本リポジトリ側で単独定義しない。
+- **障害分離の維持**: compositor がクラッシュしてもカーネルやユーザーセッション全体を巻き込まない境界（`displayd` / `compd` / `waylandd` / `lockd` / `sessiond` / `watchdog`）を維持する。
+- **Linux 単体実行の維持**: 統合配備を見据えつつも、既存 Linux 上で独立起動・検証可能な構成を維持する。
+- **GPGPU / TASM 進化余地の維持**: `COSM-GPGPU` の dispatch・`ASM optimizer` 進化を妨げる固定ハードウェア仮定や重複 compute 実装を持ち込まない。
