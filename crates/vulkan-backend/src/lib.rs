@@ -3187,8 +3187,40 @@ mod tests {
         backend
             .release_dmabuf_to_external(&handle)
             .expect("second release back to external queue");
+
+        // Write a second distinct pattern while external owns the buffer, then re-acquire.
+        let expected_v2: Vec<u32> = (0..(width * height))
+            .map(|i| 0xff00_0000u32 | ((i.wrapping_mul(0x0003_0701) ^ 0x005a_a55a) & 0x00ff_ffff))
+            .collect();
+        assert_ne!(expected_v2, expected);
+        {
+            let inner = backend.inner.lock();
+            let device = inner.device.as_ref().unwrap();
+            let ptr = unsafe {
+                device.map_memory(export_mem, 0, plane_size, vk::MemoryMapFlags::empty())
+            }
+            .expect("map export mem for second pattern");
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    expected_v2.as_ptr() as *const u8,
+                    ptr as *mut u8,
+                    plane_size as usize,
+                );
+                device.unmap_memory(export_mem);
+            }
+        }
+        let pixels_v2 = backend
+            .readback_dmabuf_image_rgba(&handle)
+            .expect("re-acquire after second producer write must succeed");
+        assert_eq!(
+            pixels_v2, expected_v2,
+            "all imported DMA-BUF pixels must match second producer pattern"
+        );
+        backend
+            .release_dmabuf_to_external(&handle)
+            .expect("final release back to external queue");
         println!(
-            "dmabuf_real_readback device={} pixels={} first_pixel=0x{:08x} last_pixel=0x{:08x} exact_match=true reuse_match=true",
+            "dmabuf_real_readback device={} pixels={} first_pixel=0x{:08x} last_pixel=0x{:08x} exact_match=true reuse_match=true reuse_write_match=true",
             info.device_name,
             pixels.len(),
             pixels[0],

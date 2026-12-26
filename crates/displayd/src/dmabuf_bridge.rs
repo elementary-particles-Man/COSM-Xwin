@@ -315,9 +315,14 @@ pub fn is_dmabuf_import_supported(vulkan: &VulkanBackend) -> bool {
     vulkan.query_dmabuf_capabilities().is_import_ready()
 }
 
+/// Bounded timeout for waiting on implicit-sync producer writes before importing a DMA-BUF.
+#[allow(dead_code)]
+pub const DMABUF_PRODUCER_SYNC_TIMEOUT_MS: i32 = 2_000;
+
 /// Validates and imports a single-plane DMA-BUF frame into `vulkan`.
 ///
-/// The backend retains image ownership until `release_dmabuf_image` is called.
+/// Waits (bounded) on any implicit-sync producer writes via `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`
+/// before importing. The backend retains image ownership until `release_dmabuf_image` is called.
 #[allow(dead_code)]
 pub fn import_dmabuf_plane(
     vulkan: &VulkanBackend,
@@ -337,6 +342,8 @@ pub fn import_dmabuf_plane(
     }
     let plane = req.planes.pop().ok_or("dmabuf bridge missing plane")?;
     validate_plane_fd_extent(&plane, req.height)?;
+    let sync_fd = export_dmabuf_read_sync_file(plane.fd.as_raw_fd())?;
+    wait_sync_file_fd(sync_fd.as_raw_fd(), DMABUF_PRODUCER_SYNC_TIMEOUT_MS)?;
     vulkan.import_dmabuf_image(DmabufImportRequest {
         fd: plane.fd,
         width: req.width,
