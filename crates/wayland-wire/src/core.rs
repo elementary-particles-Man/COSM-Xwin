@@ -1492,9 +1492,12 @@ impl HeadlessWireCore {
         let y = LittleEndian::read_i32(&message.payload[8..12]);
         if buffer_id != WaylandObjectId(0) {
             let buffer = self.registry.get_object(buffer_id)?;
-            if buffer.interface != "wl_buffer" || !self.shm.buffers.contains_key(&buffer_id) {
+            if buffer.interface != "wl_buffer"
+                || (!self.shm.buffers.contains_key(&buffer_id)
+                    && self.single_pixel_buffer.get(buffer_id).is_none())
+            {
                 return Err(WireError::ProtocolError(format!(
-                    "wl_surface.attach requires a live wl_shm buffer: {}",
+                    "wl_surface.attach requires a live wl_shm or single-pixel buffer: {}",
                     buffer_id.0
                 )));
             }
@@ -1773,6 +1776,9 @@ impl HeadlessWireCore {
     }
 
     fn handle_shm_buffer_destroy(&mut self, message: WaylandMessage) -> Result<()> {
+        if self.single_pixel_buffer.destroy_buffer(message.header.object_id) {
+            return self.registry.destroy_object(message.header.object_id);
+        }
         self.shm.destroy_buffer(message.header.object_id)?;
         self.registry.destroy_object(message.header.object_id)
     }
@@ -4355,10 +4361,17 @@ mod physical_input_delivery_tests {
             .register_client_object(WaylandObjectId(25), "wp_commit_timing_manager_v1", 1)
             .unwrap();
 
-        // Single-pixel buffer (premultiplied valid + invalid).
+        // Single-pixel buffer (premultiplied valid + invalid + attach + wl_buffer.destroy).
         assert!(core.dispatch(msg(20, 1, &[100, 0xff00_0000, 0, 0, 0x8000_0000])).is_err());
         core.dispatch(msg(20, 1, &[101, 0x8000_0000, 0x4000_0000, 0, 0xff00_0000])).unwrap();
         assert_eq!(core.single_pixel_buffer.get(WaylandObjectId(101)).unwrap().a, 0xff00_0000);
+        core.dispatch(msg(10, 1, &[101, 0, 0])).unwrap();
+        assert_eq!(
+            core.surfaces.surfaces[&WaylandObjectId(10)].pending.buffer_id,
+            Some(WaylandObjectId(101))
+        );
+        core.dispatch(msg(101, 0, &[])).unwrap();
+        assert!(core.single_pixel_buffer.get(WaylandObjectId(101)).is_none());
 
         // Alpha modifier.
         core.dispatch(msg(21, 1, &[110, 10])).unwrap();

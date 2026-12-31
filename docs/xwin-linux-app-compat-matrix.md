@@ -3,7 +3,7 @@
 > 最上位要求 (`P0`): **Linux 上で動作する全アプリケーションが COSM-Xwin 単体上でも動作すること**（`SCOPE_REDUCTION_ALLOWED: false`）。
 > 個別アプリ専用の場当たり的修正は禁止し、プロトコル・GUI Toolkit・描画 API・デスクトップ連携の共通基盤で解消する。
 
-更新日: `2026-12-27` / 基準コミット: `4c5c77c` (`feat/p39-first-real-desktop-20261128`)
+更新日: `2027-01-01` / 基準コミット: `95afc15` (`feat/p39-first-real-desktop-20261128`)
 
 ## 1. Wayland Global / Protocol 照合（`crates/wayland-wire/src/core.rs`）
 
@@ -33,16 +33,16 @@
 | `zwp_idle_inhibit_manager_v1` | 1 | Wired | 動画再生等のスリープ抑止 |
 | `zwp_relative_pointer_manager_v1` | 1 | Wired | 相対ポインタ（3D/ゲーム） |
 | `zwp_pointer_constraints_v1` | 1 | Wired | lock / confine |
-| `xdg_activation_v1` | 1 | Wire 実装・強化済み（実機 E2E 未実施） | OS CSPRNG 128-bit token、TTL 30s、単一消費、上限 256 (`issued_tokens` / `activation_requests`)、`wl_seat` / `wl_surface` 型検証、`take_activation_requests()` 消費 API |
-| `wp_cursor_shape_manager_v1` | 1 | Wire 実装済み（実機 E2E 未実施） | `wl_pointer` 型検証、shape enum `1..=35` 検証。`get_tablet_tool_v2` は `zwp_tablet_manager_v2` 未実装のため fail-closed 拒否 |
-| `zwp_primary_selection_device_manager_v1` | 1 | Wire 実装済み（実機 E2E 未実施） | source/device/offer、`wl_seat`/`source` 型検証、MIME 上限 64、source 破棄時クリア |
+| `xdg_activation_v1` | 1 | Wire・`ProtocolSpec`・`dispatch()` E2E 済み（実クライアント未実施） | OS CSPRNG 128-bit token、TTL 30s、単一消費、上限 256、`wl_seat` / `wl_surface` 型検証、`p13_protocol_spec()` 登録・`p0_advertised_globals_dispatch_e2e` PASS |
+| `wp_cursor_shape_manager_v1` | 1 | Wire・`ProtocolSpec`・`dispatch()` E2E 済み（実クライアント未実施） | `wl_pointer` 型検証、shape enum `1..=35`、`p13_protocol_spec()` 登録。`get_tablet_tool_v2` は fail-closed 拒否 |
+| `zwp_primary_selection_device_manager_v1` | 1 | Wire・`ProtocolSpec`・`dispatch()` E2E 済み（実クライアント未実施） | source/device/offer、`wl_seat`/`source` 型検証、MIME 上限 64、`p13_protocol_spec()` 登録 |
 
 ### 1.2 未対応・要実装リスト（優先度順）
 
 | 優先度 | Protocol | 主な対象アプリ / Toolkit | 状態 |
 | :--- | :--- | :--- | :--- |
 | P0 | `zwp_linux_dmabuf_v1` (v4/v5) | Chrome / Firefox / Electron / SDL / Vulkan / OpenGL / 動画再生 | **検証・状態機械・内部 bridge・実機 RADV 往復 E2E 済み（未広告）**（`linux_dmabuf.rs` + `displayd/src/dmabuf_bridge.rs` + `vulkan-backend`: `ADMIN-DMABUF-001` quarantine 所有権修正、`reap_quarantined_dmabuf`、`XRGB`/`ARGB` 正規化、FD extent 検証、`VK_QUEUE_FAMILY_EXTERNAL` acquire/release、`DMA_BUF_IOCTL_SYNC` / `EXPORT_SYNC_FILE` 実機 `rc=0`、繰り返し書き込み再利用 `reuse_write_match=true`。`advertise_only_supported_capabilities` に従い、実クライアント GPU 描画 E2E 成立まで global 非広告） |
-| P1 | `wp_single_pixel_buffer_manager_v1` | GTK4 / wlroots 系 UI | **状態機械実装済み（未広告）**（`single_pixel_buffer.rs`: premultiplied RGBA 検証、上限 1024、ARGB8888 変換。`wl_surface.attach` 合成接続まで非広告） |
+| P1 | `wp_single_pixel_buffer_manager_v1` | GTK4 / wlroots 系 UI | **`ProtocolSpec`・`dispatch()`・`wl_surface.attach` / `wl_buffer.destroy` 配線済み（未広告）**（`single_pixel_buffer.rs`: premultiplied RGBA、上限 1024。実描画接続まで非広告） |
 | P1 | `zwp_pointer_gestures_v1` | タッチパッド swipe / pinch / hold（ブラウザ・PDF） | **状態機械実装済み（未広告）**（`pointer_gestures.rs`: swipe/pinch/hold バインド、上限 256、`wl_pointer` 破棄時クリーンアップ。イベント配信接続まで非広告） |
 | P1 | `zwp_keyboard_shortcuts_inhibit_manager_v1` | VM / RDP / フルスクリーンアプリ / ゲーム | **状態機械実装済み（未広告）**（`keyboard_shortcuts_inhibit.rs`: `(surface, seat)` 重複拒否、上限 128、`active` 状態管理、surface/seat 破棄時クリーンアップ。Authority/フォーカス接続まで非広告） |
 | P1 | `wp_alpha_modifier_v1` | 透明度合成最適化 | **状態機械実装済み（未広告）**（`alpha_modifier.rs`: `already_constructed` 検証、上限 1024、u32 multiplier → u8 スケール変換、surface 破棄時クリーンアップ。合成経路接続まで非広告） |
