@@ -105,6 +105,8 @@ pub struct HeadlessWireCore {
     pub foreign_toplevel: ForeignToplevelState,
     pub tablet: TabletManagerState,
     pub color_management: ColorManagementState,
+    /// Committed 1x1 ARGB8888 pixel snapshot per surface for `wp_single_pixel_buffer_manager_v1`.
+    pub single_pixel_committed_pixels: std::collections::HashMap<WaylandObjectId, u32>,
     globals: Vec<WireGlobal>,
     real_outputs: Vec<(String, i32, i32, i32, i32, u32, u32)>,
     surface_output_membership:
@@ -159,6 +161,7 @@ impl Default for HeadlessWireCore {
             foreign_toplevel: ForeignToplevelState::new(),
             tablet: TabletManagerState::new(),
             color_management: ColorManagementState::new(),
+            single_pixel_committed_pixels: std::collections::HashMap::new(),
             globals: Vec::new(),
             real_outputs: Vec::new(),
             surface_output_membership: std::collections::HashMap::new(),
@@ -1476,6 +1479,7 @@ impl HeadlessWireCore {
         self.fifo.remove_surface(surface_id);
         self.commit_timing.remove_surface(surface_id);
         self.color_management.remove_surface(surface_id);
+        self.single_pixel_committed_pixels.remove(&surface_id);
         for event in self.pointer_constraints.surface_destroyed(surface_id) {
             self.events_out.push(event);
         }
@@ -1600,6 +1604,25 @@ impl HeadlessWireCore {
     fn handle_surface_commit(&mut self, message: WaylandMessage) -> Result<()> {
         let id = message.header.object_id;
         self.surfaces.commit(id);
+        // Snapshot single-pixel buffer pixels so client destroy/reuse never loses the committed frame,
+        // and release the 1x1 wl_buffer immediately once copied.
+        let committed_buf = self.surfaces.surfaces.get(&id).and_then(|s| s.current.buffer_id);
+        match committed_buf.and_then(|bid| self.single_pixel_buffer.get(bid).map(|spb| (bid, spb)))
+        {
+            Some((buf_id, spb)) => {
+                self.single_pixel_committed_pixels.insert(id, spb.to_argb8888_u32());
+                if self.registry.get_object(buf_id).is_ok() {
+                    self.events_out.push(WaylandMessage::new(
+                        buf_id,
+                        WaylandOpcode(0), // wl_buffer.release
+                        Vec::new(),
+                    ));
+                }
+            }
+            None => {
+                self.single_pixel_committed_pixels.remove(&id);
+            }
+        }
         self.xdg_shell.commit_toplevel_for_surface(id);
         self.viewport.commit(id);
         self.update_surface_output_membership(id)?;
@@ -1631,6 +1654,7 @@ impl HeadlessWireCore {
         if self.defer_presentation_feedback {
             return Ok(());
         }
+        let _ = self.fifo.clear_barrier(id);
         for fid in feedback_ids {
             let now = self.clock.now_nsec();
             let sec_hi = (now >> 32) as u32;
@@ -4551,5 +4575,52 @@ mod physical_input_delivery_tests {
         assert!(core.dispatch(msg(21, 1, &[202, 10])).is_err());
         assert!(core.registry.get_object(WaylandObjectId(202)).is_err());
         assert!(core.pop_event().is_none());
+    }
+
+    #[test]
+    fn single_pixel_commit_snapshot_survives_destroy_and_emits_release() {
+        let mut core = HeadlessWireCore::default();
+        let u32s = |vals: &[u32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let msg = |obj: u32, op: u16, vals: &[u32]| {
+            WaylandMessage::new(WaylandObjectId(obj), WaylandOpcode(op), u32s(vals))
+        };
+
+        core.registry.register_client_object(WaylandObjectId(10), "wl_surface", 4).unwrap();
+        core.surfaces.create_surface(WaylandObjectId(10));
+        core.registry
+            .register_client_object(WaylandObjectId(20), "wp_single_pixel_buffer_manager_v1", 1)
+            .unwrap();
+        core.registry.register_client_object(WaylandObjectId(24), "wp_fifo_manager_v1", 1).unwrap();
+
+        // Set FIFO barrier before commit; commit should clear it when not deferred.
+        core.dispatch(msg(24, 1, &[140, 10])).unwrap();
+        core.dispatch(msg(140, 0, &[])).unwrap();
+
+        // Create single-pixel buffer, attach, commit -> emits wl_buffer.release & snapshots ARGB8888.
+        core.dispatch(msg(20, 1, &[101, 0xff00_0000, 0x8000_0000, 0x2000_0000, 0xff00_0000]))
+            .unwrap();
+        core.dispatch(msg(10, 1, &[101, 0, 0])).unwrap();
+        core.dispatch(msg(10, 6, &[])).unwrap(); // wl_surface.commit
+
+        let mut saw_release = false;
+        while let Some(ev) = core.pop_event() {
+            if ev.header.object_id == WaylandObjectId(101) && ev.header.opcode == WaylandOpcode(0) {
+                saw_release = true;
+            }
+        }
+        assert!(saw_release, "single-pixel commit must emit wl_buffer.release");
+        assert_eq!(core.single_pixel_committed_pixels.get(&WaylandObjectId(10)), Some(&0xffff_8020));
+        assert!(!core.fifo.clear_barrier(WaylandObjectId(10)), "commit must clear FIFO barrier");
+
+        // Destroying wl_buffer after commit preserves committed pixel snapshot.
+        core.dispatch(msg(101, 0, &[])).unwrap();
+        assert!(core.single_pixel_buffer.get(WaylandObjectId(101)).is_none());
+        assert_eq!(core.single_pixel_committed_pixels.get(&WaylandObjectId(10)), Some(&0xffff_8020));
+
+        // Destroying surface clears snapshot.
+        core.dispatch(msg(10, 0, &[])).unwrap();
+        assert!(core.single_pixel_committed_pixels.is_empty());
     }
 }
