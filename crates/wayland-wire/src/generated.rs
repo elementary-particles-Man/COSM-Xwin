@@ -230,6 +230,74 @@ pub fn p13_protocol_spec() -> &'static ProtocolSpec {
     </request>
     <request name="destroy" type="destructor"/>
   </interface>
+  <interface name="xdg_activation_v1" version="1">
+    <request name="destroy" type="destructor"/>
+    <request name="get_activation_token">
+      <arg name="id" type="new_id" interface="xdg_activation_token_v1"/>
+    </request>
+    <request name="activate">
+      <arg name="token" type="string"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+  <interface name="xdg_activation_token_v1" version="1">
+    <request name="set_serial">
+      <arg name="serial" type="uint"/>
+      <arg name="seat" type="object" interface="wl_seat"/>
+    </request>
+    <request name="set_app_id">
+      <arg name="app_id" type="string"/>
+    </request>
+    <request name="set_surface">
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+    <request name="commit"/>
+    <request name="destroy" type="destructor"/>
+    <event name="done">
+      <arg name="token" type="string"/>
+    </event>
+  </interface>
+  <interface name="wp_cursor_shape_manager_v1" version="1">
+    <request name="destroy" type="destructor"/>
+    <request name="get_pointer">
+      <arg name="cursor_shape_device" type="new_id" interface="wp_cursor_shape_device_v1"/>
+      <arg name="pointer" type="object" interface="wl_pointer"/>
+    </request>
+    <request name="get_tablet_tool_v2">
+      <arg name="cursor_shape_device" type="new_id" interface="wp_cursor_shape_device_v1"/>
+      <arg name="tablet_tool" type="object"/>
+    </request>
+  </interface>
+  <interface name="wp_cursor_shape_device_v1" version="1">
+    <request name="destroy" type="destructor"/>
+    <request name="set_shape">
+      <arg name="serial" type="uint"/>
+      <arg name="shape" type="uint"/>
+    </request>
+  </interface>
+  <interface name="zwp_primary_selection_device_manager_v1" version="1">
+    <request name="create_source">
+      <arg name="id" type="new_id" interface="zwp_primary_selection_source_v1"/>
+    </request>
+    <request name="get_device">
+      <arg name="id" type="new_id" interface="zwp_primary_selection_device_v1"/>
+      <arg name="seat" type="object" interface="wl_seat"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+  </interface>
+  <interface name="zwp_primary_selection_source_v1" version="1">
+    <request name="offer">
+      <arg name="mime_type" type="string"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+  </interface>
+  <interface name="zwp_primary_selection_device_v1" version="1">
+    <request name="set_selection">
+      <arg name="source" type="object" interface="zwp_primary_selection_source_v1" allow-null="true"/>
+      <arg name="serial" type="uint"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+  </interface>
 </protocol>"#;
         let p1_p2 =
             ProtocolSpec::parse(P1_P2_STAGING_XML).expect("failed to parse p1/p2 staging xml");

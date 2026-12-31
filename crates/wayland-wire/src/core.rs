@@ -4399,4 +4399,64 @@ mod physical_input_delivery_tests {
         assert_eq!(core.tearing_control.hint_for_surface(WaylandObjectId(10)), None);
         assert!(core.commit_timing.timers.is_empty());
     }
+
+    #[test]
+    fn p0_advertised_globals_dispatch_e2e() {
+        let mut core = HeadlessWireCore::default();
+        let u32s = |vals: &[u32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let msg = |obj: u32, op: u16, payload: Vec<u8>| {
+            WaylandMessage::new(WaylandObjectId(obj), WaylandOpcode(op), payload)
+        };
+
+        core.registry.register_client_object(WaylandObjectId(10), "wl_surface", 4).unwrap();
+        core.surfaces.create_surface(WaylandObjectId(10));
+        core.registry.register_client_object(WaylandObjectId(11), "wl_seat", 7).unwrap();
+        core.registry.register_client_object(WaylandObjectId(12), "wl_pointer", 7).unwrap();
+        core.registry.register_client_object(WaylandObjectId(30), "xdg_activation_v1", 1).unwrap();
+        core.registry
+            .register_client_object(WaylandObjectId(31), "wp_cursor_shape_manager_v1", 1)
+            .unwrap();
+        core.registry
+            .register_client_object(WaylandObjectId(32), "zwp_primary_selection_device_manager_v1", 1)
+            .unwrap();
+
+        // xdg_activation_v1: get_activation_token -> set_surface -> commit -> done -> activate.
+        core.dispatch(msg(30, 1, u32s(&[100]))).unwrap();
+        core.dispatch(msg(100, 2, u32s(&[10]))).unwrap();
+        core.dispatch(msg(100, 3, vec![])).unwrap();
+        let mut done_ev = None;
+        while let Some(ev) = core.pop_event() {
+            if ev.header.object_id == WaylandObjectId(100) && ev.header.opcode == WaylandOpcode(0) {
+                done_ev = Some(ev);
+            }
+        }
+        let done_ev = done_ev.expect("xdg_activation_token_v1.done event");
+        let mut off = 0;
+        let token = crate::args::decode_string(&done_ev.payload, &mut off).unwrap();
+        assert!(token.starts_with("cosm-act-"));
+        let mut activate_payload = Vec::new();
+        crate::args::encode_string(&token, &mut activate_payload);
+        activate_payload.extend_from_slice(&10u32.to_le_bytes());
+        core.dispatch(msg(30, 2, activate_payload)).unwrap();
+        assert_eq!(core.xdg_activation.take_activation_requests().len(), 1);
+        core.dispatch(msg(100, 4, vec![])).unwrap();
+
+        // wp_cursor_shape_manager_v1: get_pointer -> set_shape -> destroy; tablet tool fails closed.
+        core.dispatch(msg(31, 1, u32s(&[110, 12]))).unwrap();
+        core.dispatch(msg(110, 1, u32s(&[42, 1]))).unwrap();
+        core.dispatch(msg(110, 0, vec![])).unwrap();
+        assert!(core.dispatch(msg(31, 2, u32s(&[111, 12]))).is_err());
+
+        // zwp_primary_selection_device_manager_v1: create_source -> offer -> get_device -> set_selection.
+        core.dispatch(msg(32, 0, u32s(&[120]))).unwrap();
+        let mut mime_payload = Vec::new();
+        crate::args::encode_string("text/plain;charset=utf-8", &mut mime_payload);
+        core.dispatch(msg(120, 0, mime_payload)).unwrap();
+        core.dispatch(msg(32, 1, u32s(&[121, 11]))).unwrap();
+        core.dispatch(msg(121, 0, u32s(&[120, 99]))).unwrap();
+        core.dispatch(msg(121, 1, vec![])).unwrap();
+        core.dispatch(msg(120, 1, vec![])).unwrap();
+    }
 }
