@@ -152,6 +152,90 @@ pub fn p13_protocol_spec() -> &'static ProtocolSpec {
         for (name, iface) in pointer_constraints.interfaces {
             core.interfaces.insert(name, iface);
         }
+        const P1_P2_STAGING_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="cosm_xwin_p1_p2_staging">
+  <interface name="wp_single_pixel_buffer_manager_v1" version="1">
+    <request name="destroy" type="destructor"/>
+    <request name="create_u32_rgba_buffer">
+      <arg name="id" type="new_id" interface="wl_buffer"/>
+      <arg name="r" type="uint"/>
+      <arg name="g" type="uint"/>
+      <arg name="b" type="uint"/>
+      <arg name="a" type="uint"/>
+    </request>
+  </interface>
+  <interface name="wp_alpha_modifier_v1" version="1">
+    <request name="destroy" type="destructor"/>
+    <request name="get_surface">
+      <arg name="id" type="new_id" interface="wp_alpha_modifier_surface_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+  <interface name="wp_alpha_modifier_surface_v1" version="1">
+    <request name="destroy" type="destructor"/>
+    <request name="set_multiplier">
+      <arg name="factor" type="uint"/>
+    </request>
+  </interface>
+  <interface name="wp_content_type_manager_v1" version="1">
+    <request name="destroy" type="destructor"/>
+    <request name="get_surface_content_type">
+      <arg name="id" type="new_id" interface="wp_content_type_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+  <interface name="wp_content_type_v1" version="1">
+    <request name="destroy" type="destructor"/>
+    <request name="set_content_type">
+      <arg name="content_type" type="uint"/>
+    </request>
+  </interface>
+  <interface name="wp_tearing_control_manager_v1" version="1">
+    <request name="destroy" type="destructor"/>
+    <request name="get_tearing_control">
+      <arg name="id" type="new_id" interface="wp_tearing_control_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+  <interface name="wp_tearing_control_v1" version="1">
+    <request name="set_presentation_hint">
+      <arg name="hint" type="uint"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+  </interface>
+  <interface name="wp_fifo_manager_v1" version="1">
+    <request name="destroy" type="destructor"/>
+    <request name="get_fifo">
+      <arg name="id" type="new_id" interface="wp_fifo_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+  <interface name="wp_fifo_v1" version="1">
+    <request name="set_barrier"/>
+    <request name="wait_barrier"/>
+    <request name="destroy" type="destructor"/>
+  </interface>
+  <interface name="wp_commit_timing_manager_v1" version="1">
+    <request name="destroy" type="destructor"/>
+    <request name="get_timer">
+      <arg name="id" type="new_id" interface="wp_commit_timer_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+  <interface name="wp_commit_timer_v1" version="1">
+    <request name="set_timestamp">
+      <arg name="tv_sec_hi" type="uint"/>
+      <arg name="tv_sec_lo" type="uint"/>
+      <arg name="tv_nsec" type="uint"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+  </interface>
+</protocol>"#;
+        let p1_p2 =
+            ProtocolSpec::parse(P1_P2_STAGING_XML).expect("failed to parse p1/p2 staging xml");
+        for (name, iface) in p1_p2.interfaces {
+            core.interfaces.insert(name, iface);
+        }
         core
     })
 }

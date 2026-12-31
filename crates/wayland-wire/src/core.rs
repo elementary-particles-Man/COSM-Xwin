@@ -763,6 +763,47 @@ impl HeadlessWireCore {
             ("zwp_primary_selection_device_v1", 1) => {
                 self.handle_primary_selection_device_destroy(message)?
             }
+            ("wp_single_pixel_buffer_manager_v1", 0) => {
+                self.registry.destroy_object(message.header.object_id)?
+            }
+            ("wp_single_pixel_buffer_manager_v1", 1) => {
+                self.handle_single_pixel_buffer_create(message)?
+            }
+            ("wp_alpha_modifier_v1", 0) => self.registry.destroy_object(message.header.object_id)?,
+            ("wp_alpha_modifier_v1", 1) => self.handle_alpha_modifier_get_surface(message)?,
+            ("wp_alpha_modifier_surface_v1", 0) => {
+                self.handle_alpha_modifier_surface_destroy(message)?
+            }
+            ("wp_alpha_modifier_surface_v1", 1) => {
+                self.handle_alpha_modifier_set_multiplier(message)?
+            }
+            ("wp_content_type_manager_v1", 0) => {
+                self.registry.destroy_object(message.header.object_id)?
+            }
+            ("wp_content_type_manager_v1", 1) => self.handle_content_type_get_surface(message)?,
+            ("wp_content_type_v1", 0) => self.handle_content_type_destroy(message)?,
+            ("wp_content_type_v1", 1) => self.handle_content_type_set(message)?,
+            ("wp_tearing_control_manager_v1", 0) => {
+                self.registry.destroy_object(message.header.object_id)?
+            }
+            ("wp_tearing_control_manager_v1", 1) => self.handle_tearing_control_get(message)?,
+            ("wp_tearing_control_v1", 0) => self.handle_tearing_control_set_hint(message)?,
+            ("wp_tearing_control_v1", 1) => self.handle_tearing_control_destroy(message)?,
+            ("wp_fifo_manager_v1", 0) => self.registry.destroy_object(message.header.object_id)?,
+            ("wp_fifo_manager_v1", 1) => self.handle_fifo_get(message)?,
+            ("wp_fifo_v1", 0) => self.fifo.set_barrier(message.header.object_id)?,
+            ("wp_fifo_v1", 1) => {
+                return Err(WireError::ProtocolError(
+                    "wp_fifo_v1.wait_barrier requires presentation scheduler wiring".into(),
+                ))
+            }
+            ("wp_fifo_v1", 2) => self.handle_fifo_destroy(message)?,
+            ("wp_commit_timing_manager_v1", 0) => {
+                self.registry.destroy_object(message.header.object_id)?
+            }
+            ("wp_commit_timing_manager_v1", 1) => self.handle_commit_timing_get_timer(message)?,
+            ("wp_commit_timer_v1", 0) => self.handle_commit_timer_set_timestamp(message)?,
+            ("wp_commit_timer_v1", 1) => self.handle_commit_timer_destroy(message)?,
             _ => {
                 return Err(WireError::ProtocolError(format!(
                     "unhandled opcode {} for {}",
@@ -3793,6 +3834,133 @@ impl HeadlessWireCore {
         self.registry.destroy_object(message.header.object_id)
     }
 
+    fn handle_single_pixel_buffer_create(&mut self, message: WaylandMessage) -> Result<()> {
+        if message.payload.len() < 20 {
+            return Err(WireError::Incomplete);
+        }
+        let new_id = WaylandObjectId(LittleEndian::read_u32(&message.payload[0..4]));
+        let r = LittleEndian::read_u32(&message.payload[4..8]);
+        let g = LittleEndian::read_u32(&message.payload[8..12]);
+        let b = LittleEndian::read_u32(&message.payload[12..16]);
+        let a = LittleEndian::read_u32(&message.payload[16..20]);
+        self.single_pixel_buffer.create_u32_rgba_buffer(new_id, r, g, b, a)?;
+        self.registry.register_client_object(new_id, "wl_buffer", 1)
+    }
+
+    fn handle_alpha_modifier_get_surface(&mut self, message: WaylandMessage) -> Result<()> {
+        if message.payload.len() < 8 {
+            return Err(WireError::Incomplete);
+        }
+        let new_id = WaylandObjectId(LittleEndian::read_u32(&message.payload[0..4]));
+        let surface_id = WaylandObjectId(LittleEndian::read_u32(&message.payload[4..8]));
+        self.require_object_interface(surface_id, "wl_surface")?;
+        self.alpha_modifier.get_surface(new_id, surface_id)?;
+        self.registry.register_client_object(new_id, "wp_alpha_modifier_surface_v1", 1)
+    }
+
+    fn handle_alpha_modifier_set_multiplier(&mut self, message: WaylandMessage) -> Result<()> {
+        if message.payload.len() < 4 {
+            return Err(WireError::Incomplete);
+        }
+        let factor = LittleEndian::read_u32(&message.payload[0..4]);
+        self.alpha_modifier.set_multiplier(message.header.object_id, factor)
+    }
+
+    fn handle_alpha_modifier_surface_destroy(&mut self, message: WaylandMessage) -> Result<()> {
+        self.alpha_modifier.destroy(message.header.object_id);
+        self.registry.destroy_object(message.header.object_id)
+    }
+
+    fn handle_content_type_get_surface(&mut self, message: WaylandMessage) -> Result<()> {
+        if message.payload.len() < 8 {
+            return Err(WireError::Incomplete);
+        }
+        let new_id = WaylandObjectId(LittleEndian::read_u32(&message.payload[0..4]));
+        let surface_id = WaylandObjectId(LittleEndian::read_u32(&message.payload[4..8]));
+        self.require_object_interface(surface_id, "wl_surface")?;
+        self.content_type.get_surface_content_type(new_id, surface_id)?;
+        self.registry.register_client_object(new_id, "wp_content_type_v1", 1)
+    }
+
+    fn handle_content_type_set(&mut self, message: WaylandMessage) -> Result<()> {
+        if message.payload.len() < 4 {
+            return Err(WireError::Incomplete);
+        }
+        let raw_type = LittleEndian::read_u32(&message.payload[0..4]);
+        self.content_type.set_content_type(message.header.object_id, raw_type)
+    }
+
+    fn handle_content_type_destroy(&mut self, message: WaylandMessage) -> Result<()> {
+        self.content_type.destroy(message.header.object_id);
+        self.registry.destroy_object(message.header.object_id)
+    }
+
+    fn handle_tearing_control_get(&mut self, message: WaylandMessage) -> Result<()> {
+        if message.payload.len() < 8 {
+            return Err(WireError::Incomplete);
+        }
+        let new_id = WaylandObjectId(LittleEndian::read_u32(&message.payload[0..4]));
+        let surface_id = WaylandObjectId(LittleEndian::read_u32(&message.payload[4..8]));
+        self.require_object_interface(surface_id, "wl_surface")?;
+        self.tearing_control.get_tearing_control(new_id, surface_id)?;
+        self.registry.register_client_object(new_id, "wp_tearing_control_v1", 1)
+    }
+
+    fn handle_tearing_control_set_hint(&mut self, message: WaylandMessage) -> Result<()> {
+        if message.payload.len() < 4 {
+            return Err(WireError::Incomplete);
+        }
+        let raw_hint = LittleEndian::read_u32(&message.payload[0..4]);
+        self.tearing_control.set_presentation_hint(message.header.object_id, raw_hint)
+    }
+
+    fn handle_tearing_control_destroy(&mut self, message: WaylandMessage) -> Result<()> {
+        self.tearing_control.destroy(message.header.object_id);
+        self.registry.destroy_object(message.header.object_id)
+    }
+
+    fn handle_fifo_get(&mut self, message: WaylandMessage) -> Result<()> {
+        if message.payload.len() < 8 {
+            return Err(WireError::Incomplete);
+        }
+        let new_id = WaylandObjectId(LittleEndian::read_u32(&message.payload[0..4]));
+        let surface_id = WaylandObjectId(LittleEndian::read_u32(&message.payload[4..8]));
+        self.require_object_interface(surface_id, "wl_surface")?;
+        self.fifo.get_fifo(new_id, surface_id)?;
+        self.registry.register_client_object(new_id, "wp_fifo_v1", 1)
+    }
+
+    fn handle_fifo_destroy(&mut self, message: WaylandMessage) -> Result<()> {
+        self.fifo.destroy(message.header.object_id);
+        self.registry.destroy_object(message.header.object_id)
+    }
+
+    fn handle_commit_timing_get_timer(&mut self, message: WaylandMessage) -> Result<()> {
+        if message.payload.len() < 8 {
+            return Err(WireError::Incomplete);
+        }
+        let new_id = WaylandObjectId(LittleEndian::read_u32(&message.payload[0..4]));
+        let surface_id = WaylandObjectId(LittleEndian::read_u32(&message.payload[4..8]));
+        self.require_object_interface(surface_id, "wl_surface")?;
+        self.commit_timing.get_timer(new_id, surface_id)?;
+        self.registry.register_client_object(new_id, "wp_commit_timer_v1", 1)
+    }
+
+    fn handle_commit_timer_set_timestamp(&mut self, message: WaylandMessage) -> Result<()> {
+        if message.payload.len() < 12 {
+            return Err(WireError::Incomplete);
+        }
+        let sec_hi = LittleEndian::read_u32(&message.payload[0..4]);
+        let sec_lo = LittleEndian::read_u32(&message.payload[4..8]);
+        let nsec = LittleEndian::read_u32(&message.payload[8..12]);
+        self.commit_timing.set_timestamp(message.header.object_id, sec_hi, sec_lo, nsec)
+    }
+
+    fn handle_commit_timer_destroy(&mut self, message: WaylandMessage) -> Result<()> {
+        self.commit_timing.destroy(message.header.object_id);
+        self.registry.destroy_object(message.header.object_id)
+    }
+
     fn handle_relative_pointer_get(&mut self, message: WaylandMessage) -> Result<()> {
         if message.payload.len() < 8 {
             return Err(WireError::Incomplete);
@@ -4155,5 +4323,80 @@ mod physical_input_delivery_tests {
         let key = core.pop_event().unwrap();
         assert_eq!(key.header.opcode, WaylandOpcode(3));
         assert_eq!(LittleEndian::read_u32(&key.payload[8..12]), 30);
+    }
+
+    #[test]
+    fn p1_p2_dispatch_handlers_validate_and_cleanup() {
+        let mut core = HeadlessWireCore::default();
+        let u32s = |vals: &[u32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let msg = |obj: u32, op: u16, vals: &[u32]| {
+            WaylandMessage::new(WaylandObjectId(obj), WaylandOpcode(op), u32s(vals))
+        };
+
+        // Register a wl_surface and the unadvertised P1/P2 managers directly.
+        core.registry.register_client_object(WaylandObjectId(10), "wl_surface", 4).unwrap();
+        core.surfaces.create_surface(WaylandObjectId(10));
+        core.registry
+            .register_client_object(WaylandObjectId(20), "wp_single_pixel_buffer_manager_v1", 1)
+            .unwrap();
+        core.registry
+            .register_client_object(WaylandObjectId(21), "wp_alpha_modifier_v1", 1)
+            .unwrap();
+        core.registry
+            .register_client_object(WaylandObjectId(22), "wp_content_type_manager_v1", 1)
+            .unwrap();
+        core.registry
+            .register_client_object(WaylandObjectId(23), "wp_tearing_control_manager_v1", 1)
+            .unwrap();
+        core.registry.register_client_object(WaylandObjectId(24), "wp_fifo_manager_v1", 1).unwrap();
+        core.registry
+            .register_client_object(WaylandObjectId(25), "wp_commit_timing_manager_v1", 1)
+            .unwrap();
+
+        // Single-pixel buffer (premultiplied valid + invalid).
+        assert!(core.dispatch(msg(20, 1, &[100, 0xff00_0000, 0, 0, 0x8000_0000])).is_err());
+        core.dispatch(msg(20, 1, &[101, 0x8000_0000, 0x4000_0000, 0, 0xff00_0000])).unwrap();
+        assert_eq!(core.single_pixel_buffer.get(WaylandObjectId(101)).unwrap().a, 0xff00_0000);
+
+        // Alpha modifier.
+        core.dispatch(msg(21, 1, &[110, 10])).unwrap();
+        core.dispatch(msg(110, 1, &[u32::MAX / 2])).unwrap();
+        assert_eq!(core.alpha_modifier.multiplier_for_surface(WaylandObjectId(10)), Some(u32::MAX / 2));
+
+        // Content type.
+        core.dispatch(msg(22, 1, &[120, 10])).unwrap();
+        core.dispatch(msg(120, 1, &[2])).unwrap();
+        assert_eq!(
+            core.content_type.for_surface(WaylandObjectId(10)),
+            Some(crate::content_type::ContentType::Video)
+        );
+
+        // Tearing control.
+        core.dispatch(msg(23, 1, &[130, 10])).unwrap();
+        core.dispatch(msg(130, 0, &[1])).unwrap();
+        assert_eq!(
+            core.tearing_control.hint_for_surface(WaylandObjectId(10)),
+            Some(crate::tearing_control::PresentationHint::Async)
+        );
+
+        // FIFO: set_barrier ok, wait_barrier fail-closed, destroy ok.
+        core.dispatch(msg(24, 1, &[140, 10])).unwrap();
+        core.dispatch(msg(140, 0, &[])).unwrap();
+        assert!(core.dispatch(msg(140, 1, &[])).is_err());
+        core.dispatch(msg(140, 2, &[])).unwrap();
+
+        // Commit timing.
+        core.dispatch(msg(25, 1, &[150, 10])).unwrap();
+        core.dispatch(msg(150, 0, &[0, 5, 123])).unwrap();
+        assert_eq!(core.commit_timing.take_timestamp(WaylandObjectId(10)), Some(5_000_000_123));
+
+        // Destroy surface cleans up remaining attached states.
+        core.dispatch(msg(10, 0, &[])).unwrap();
+        assert_eq!(core.alpha_modifier.multiplier_for_surface(WaylandObjectId(10)), None);
+        assert_eq!(core.content_type.for_surface(WaylandObjectId(10)), None);
+        assert_eq!(core.tearing_control.hint_for_surface(WaylandObjectId(10)), None);
+        assert!(core.commit_timing.timers.is_empty());
     }
 }
