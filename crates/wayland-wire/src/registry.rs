@@ -71,6 +71,11 @@ impl WireObjectRegistry {
         }
     }
 
+    /// Reverts a failed in-flight `register_client_object` without emitting `delete_id`.
+    pub fn rollback_client_object(&mut self, id: WaylandObjectId) {
+        self.objects.remove(&id);
+    }
+
     pub fn take_delete_id_events(&mut self) -> Vec<WaylandObjectId> {
         let ids: Vec<_> = self
             .retired_pending_delete
